@@ -4,7 +4,8 @@
       "WebSearch",
       "WebFetch(domain:github.com)",
       "WebFetch(domain:raw.githubusercontent.com)",
-      "mcp__plugin_claude-split-container_split__run_bash_container"
+      "mcp__plugin_claude-split-container_split__run_bash_container",
+      "WebFetch(domain:api.github.com)"
     ]
   }
 }

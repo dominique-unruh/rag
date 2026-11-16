@@ -1,18 +1,7 @@
-# Python
+/storage/
+/secrets/
+# Scratch space (e.g. upstream RAGFlow clone for code reading)
+/.tmp/
+.idea/workspace.xml
 __pycache__/
-*.py[cod]
-*.egg-info/
-.pytest_cache/
 .venv/
-
-# Project runtime data (also matches a `storage` symlink to an external dir)
-/storage
-config.yaml
-
-# Editor / OS
-.DS_Store
-
-
-
-/dominique-notes.md
-/tmp/

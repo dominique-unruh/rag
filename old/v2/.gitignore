@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Project runtime data (also matches a `storage` symlink to an external dir)
+/storage
+config.yaml
+
+# Editor / OS
+.DS_Store
+
+
+
+/dominique-notes.md
+/tmp/
