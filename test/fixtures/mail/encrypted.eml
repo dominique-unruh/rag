@@ -1,0 +1,19 @@
+From: Anna Beispiel <anna@example.org>
+To: bob@example.org
+Subject: Vertraulich
+Date: Mon, 09 Nov 2026 10:00:00 +0100
+Message-ID: <enc-9@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary="ENC"
+
+--ENC
+Content-Type: application/pgp-encrypted
+
+Version: 1
+--ENC
+Content-Type: application/octet-stream; name="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+hQEMA0xxxxxxxxxxAQf/fake
+-----END PGP MESSAGE-----
+--ENC--

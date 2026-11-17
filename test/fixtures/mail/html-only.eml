@@ -1,0 +1,15 @@
+From: Quantenkaffee Newsletter <news@kaffee.example.org>
+To: bob@example.org
+Subject: Newsletter: Quantenkaffee im Flur
+Date: Wed, 04 Nov 2026 11:00:00 +0000
+Message-ID: <news-4@kaffee.example.org>
+List-Id: Kaffee-News <kaffee-news.example.org>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><head><style>p{color:red}</style><script>track()</script></head><body>
+<p>Der <b>Quantenkaffee</b> wird ab Montag im Flur ausgeschenkt.</p>
+<p>Details: <a href="https://kaffee.example.org/details">Kaffeeplan</a></p>
+<img src="https://tracker.example.org/pixel.gif" width="1" height="1">
+<img src="https://kaffee.example.org/tasse.jpg" alt="Kaffeetasse">
+</body></html>

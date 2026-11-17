@@ -11,18 +11,25 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
-    "test:sandbox": "RAG_SANDBOX_TESTS=1 vitest run test/sandbox"
+    "test:sandbox": "RAG_SANDBOX_TESTS=1 vitest run test/sandbox",
+    "mail": "tsx src/mail/main.ts"
   },
   "dependencies": {
     "@napi-rs/keyring": "^2.1.2",
     "commander": "^15.1.0",
+    "linkedom": "^0.18.15",
+    "mail-link": "^0.1.0",
+    "postal-mime": "^4.2.1",
+    "turndown": "^7.2.5",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.6",
+    "@types/turndown": "^5.0.6",
     "eslint": "^10.15.0",
+    "globals": "^17.14.0",
     "tsx": "^4.23.15",
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.73.0",

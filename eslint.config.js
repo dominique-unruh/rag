@@ -3,6 +3,7 @@
 //   - src/shared/ must not import from any command directory;
 //   - a command (src/<command>/) may import src/shared/ but no other command.
 import js from "@eslint/js";
+import globals from "globals";
 import tseslint from "typescript-eslint";
 
 // Command directories under src/. Add new commands here so the boundary rule
@@ -21,6 +22,11 @@ export default tseslint.config(
   { ignores: ["node_modules/", ".tmp/", "old/", "secrets/", ".devcontainer/"] },
   js.configs.recommended,
   ...tseslint.configs.strict,
+  {
+    // Plain JS files (configs, fixture generators) run under Node.
+    files: ["**/*.js", "**/*.mjs"],
+    languageOptions: { globals: globals.node },
+  },
   {
     // Tests assert presence with expect() and then use the value; `!` is fine there.
     files: ["test/**/*.ts"],

@@ -306,6 +306,16 @@ anything failed.
   through `reference_metadata` (§8), which lets the model see `source_url` and cite it.
 - **Dates in filters**: only `YYYY-MM-DD` values compare as dates (hence `date` and
   `datetime`).
+- **Vision enhancement** (verified 2026-11-18): the dataset's `parser_config` needs
+  `{"Parser:HipSignsRhyme": {"enable_vision_enhancement": true}}` (the parser component
+  id of the built-in general pipeline). With no `vlm.llm_id`, the account's default
+  vision model is used. The description is put into the chunk text, and the image is
+  attached to the chunk.
+- **Citations** (verified 2026-11-18): with `prompt_config.reference_metadata =
+  {include: true, fields: [...]}`, every reference chunk carries `document_metadata`
+  and the model sees it. Asked for it, the model writes the correct mail-link. By
+  default it cites as `[ID:n]`, whose popover shows the chunk text, including the
+  `Link:` line.
 - **API quirks**:
   - dataset creation needs `parse_type: 1` and `parser_id`;
   - model/provider settings need the web session, not the API key.

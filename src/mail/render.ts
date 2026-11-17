@@ -1,0 +1,156 @@
+/**
+ * One mail → one RAGFlow document (PLAN.md §6.2, §6.4).
+ *
+ * The document is Markdown: a header block (subject, people, date, mail-link,
+ * attachment list) followed by the body. The header block is in the *text*
+ * because RAGFlow does not index metadata; whatever should be findable by
+ * search must be written out. The metadata (`meta_fields`) is for filtering,
+ * thread navigation and citations.
+ */
+import { buildMailLink, messageToFields } from "mail-link";
+import type { MetaFields } from "../shared/ragflow/index.ts";
+import { type BodyOptions, renderBody } from "./body.ts";
+import { type MailPart, type ParsedMail, type Person, parseMail, splitParts } from "./parse.ts";
+
+/** Where a mail was seen; a mail can be in several folders/accounts of one dataset. */
+export interface MailLocation {
+  account: string;
+  folder: string;
+}
+
+export interface RenderContext {
+  locations: MailLocation[];
+  /** Raw IMAP flags, e.g. `\Seen`, `$Forwarded`. */
+  flags: string[];
+  /** Landing page for mail-links, e.g. https://qis.rwth-aachen.de/people/unruh/tools/mail-link/ */
+  mailLinkBase: string;
+  body?: BodyOptions;
+}
+
+export interface MailDocument {
+  /** Document name in RAGFlow (ends in `.md`). */
+  name: string;
+  /** The Markdown text that gets uploaded. */
+  content: string;
+  metaFields: MetaFields;
+  /** Real attachments (not inline images), to become their own documents. */
+  attachments: MailPart[];
+  /** The normalised mail, for callers that need more than the document. */
+  mail: ParsedMail;
+}
+
+/** Parse and render a raw mail. */
+export async function renderMail(raw: Uint8Array, context: RenderContext): Promise<MailDocument> {
+  return renderParsedMail(await parseMail(raw), raw, context);
+}
+
+export function renderParsedMail(mail: ParsedMail, raw: Uint8Array, context: RenderContext): MailDocument {
+  const split = splitParts(mail);
+  const inline = split.inline;
+  // An encrypted mail's parts are ciphertext, not attachments anyone could read.
+  const attachments = mail.encrypted ? [] : split.attachments;
+  const link = mailLink(mail, raw, context.mailLinkBase);
+  const attachmentNames = attachments.map(attachmentLabel);
+
+  const header: string[] = [`# ${mail.subject || "(no subject)"}`, ""];
+  if (mail.from) header.push(`From: ${formatPerson(mail.from)}`);
+  if (mail.to.length) header.push(`To: ${mail.to.map(formatPerson).join(", ")}`);
+  if (mail.cc.length) header.push(`Cc: ${mail.cc.map(formatPerson).join(", ")}`);
+  if (mail.date) header.push(`Date: ${formatLocal(mail.date, mail.dateOffsetMinutes)}`);
+  if (link) header.push(`Link: ${link}`);
+  if (attachmentNames.length) header.push(`Attachments: ${attachmentNames.join(", ")}`);
+
+  const body = mail.encrypted
+    ? "[This mail is encrypted; its content is not indexed.]"
+    : renderBody(mail.html, mail.text, inline, context.body).markdown;
+
+  return {
+    name: documentName(mail),
+    content: `${header.join("\n")}\n\n${body}\n`,
+    metaFields: metaFields(mail, context, link, attachmentNames),
+    attachments,
+    mail,
+  };
+}
+
+/** The metadata fields of PLAN.md §6.4. Empty lists and missing values are left out. */
+function metaFields(mail: ParsedMail, context: RenderContext, link: string | undefined, attachmentNames: string[]): MetaFields {
+  const meta: MetaFields = {
+    kind: "mail",
+    message_id: mail.messageId,
+    // Best effort, no merging: the oldest ancestor the mail itself names.
+    thread_id: mail.references[0] ?? mail.inReplyTo[0] ?? mail.messageId,
+  };
+  const lists: Record<string, string[]> = {
+    in_reply_to: mail.inReplyTo,
+    references: mail.references,
+    to: mail.to.map((p) => p.address),
+    cc: mail.cc.map((p) => p.address),
+    account: unique(context.locations.map((l) => l.account)),
+    folder: unique(context.locations.map((l) => `${l.account}/${l.folder}`)),
+    flags: normaliseFlags(context.flags),
+    // RAGFlow splits list values at , ; | — replace them so a filename stays one value.
+    attachments: attachmentNames.map((n) => n.replace(/\s*[,;|、，；]+\s*/g, " ")),
+  };
+  for (const [key, values] of Object.entries(lists)) if (values.length) meta[key] = values;
+  if (mail.from) meta["from"] = mail.from.address;
+  if (mail.date) {
+    meta["date"] = formatLocal(mail.date, mail.dateOffsetMinutes).slice(0, 10);
+    meta["datetime"] = mail.date.toISOString().replace(/\.\d{3}Z$/, "Z");
+  }
+  if (mail.listId) meta["list_id"] = mail.listId;
+  if (link) meta["source_url"] = link;
+  return meta;
+}
+
+/** mail-link URL from the raw headers; none for mails without a real Message-ID. */
+function mailLink(mail: ParsedMail, raw: Uint8Array, base: string): string | undefined {
+  if (mail.messageIdGenerated) return undefined;
+  const fields = messageToFields(new TextDecoder().decode(raw));
+  return fields ? buildMailLink(base, fields) : undefined;
+}
+
+/**
+ * `YYYY-MM-DD <subject> — <sender>.md`, safe for RAGFlow (no slashes or
+ * control characters, at most 255 characters). The name is weighted in
+ * RAGFlow's full-text search, so it carries the most telling words.
+ */
+export function documentName(mail: ParsedMail): string {
+  const date = mail.date ? formatLocal(mail.date, mail.dateOffsetMinutes).slice(0, 10) : "undated";
+  const sender = mail.from ? mail.from.name || mail.from.address : "unknown sender";
+  const clean = (s: string) => s.replace(/[\p{Cc}/\\]+/gu, " ").replace(/\s+/g, " ").trim();
+  const subject = clean(mail.subject) || "(no subject)";
+  const tail = ` — ${clean(sender).slice(0, 60)}.md`;
+  const head = `${date} ${subject}`;
+  return `${head.slice(0, 255 - tail.length - 1)}${tail}`;
+}
+
+function formatPerson(p: Person): string {
+  return p.name && p.name.toLowerCase() !== p.address ? `${p.name} <${p.address}>` : p.address;
+}
+
+/** `YYYY-MM-DD HH:MM +hhmm` in the sender's own time zone (as the Date header says). */
+function formatLocal(date: Date, offsetMinutes: number): string {
+  const local = new Date(date.getTime() + offsetMinutes * 60_000);
+  const sign = offsetMinutes < 0 ? "-" : "+";
+  const abs = Math.abs(offsetMinutes);
+  const zone = `${sign}${String(Math.floor(abs / 60)).padStart(2, "0")}${String(abs % 60).padStart(2, "0")}`;
+  return `${local.toISOString().slice(0, 16).replace("T", " ")} ${zone}`;
+}
+
+function attachmentLabel(part: MailPart): string {
+  return part.filename?.trim() || `unnamed ${part.mimeType}`;
+}
+
+/** `\Seen` → `seen`, `$Forwarded` → `forwarded`; `\Recent` is session state and dropped. */
+function normaliseFlags(flags: string[]): string[] {
+  return unique(
+    flags
+      .filter((f) => f.toLowerCase() !== "\\recent")
+      .map((f) => f.replace(/^[\\$]/, "").toLowerCase()),
+  );
+}
+
+function unique<T>(values: T[]): T[] {
+  return [...new Set(values)];
+}

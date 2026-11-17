@@ -1,0 +1,21 @@
+From: Clara Test <clara@example.org>
+To: Anna Beispiel <anna@example.org>
+Subject: Re: Aufsicht
+Date: Thu, 05 Nov 2026 14:00:00 +0100
+Message-ID: <gmail-5@example.org>
+In-Reply-To: <reply-2@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="ALT"
+
+--ALT
+Content-Type: text/plain; charset=utf-8
+
+Ich übernehme die Aufsicht.
+
+On Mon, Nov 2, 2026 Anna wrote:
+> die Klausur findet am 14. Februar statt.
+--ALT
+Content-Type: text/html; charset=utf-8
+
+<div dir="ltr">Ich übernehme die Aufsicht.</div><br><div class="gmail_quote"><div class="gmail_attr">On Mon, Nov 2, 2026 Anna wrote:<br></div><blockquote class="gmail_quote">die Klausur findet am 14. Februar statt.</blockquote></div>
+--ALT--
