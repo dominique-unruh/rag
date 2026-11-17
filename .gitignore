@@ -5,3 +5,6 @@
 .idea/workspace.xml
 __pycache__/
 .venv/
+node_modules/
+# Real configuration (contains account details); config.example.yaml is the template
+/config.yaml

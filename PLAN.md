@@ -265,9 +265,28 @@ The two modes:
 
 **Processing is streamed, one mail at a time**, with `parallelism` workers (default 4):
 fetch → render → upload → set metadata → trigger parsing. The mail is done at that point.
-**Aborting loses at most the `parallelism` mails in flight.** A half-finished mail (e.g.
-uploaded but no metadata yet) is cleaned up by the next full sync. The mail document is
-uploaded before its attachments.
+The number of workers is set by `mail.parallelism` in the config file (default 4). It can
+be overridden per run with `--parallelism N`.
+**Ctrl-C:**
+- **First Ctrl-C = graceful stop.** No new mails are started. The mails in flight are
+  finished completely (upload, metadata, parse request), the cursor is written, and the
+  run ends with a summary. Nothing half-done is left on the server.
+- **Second Ctrl-C = hard abort.** Leftovers are handled by the repair step below.
+- This is a general mechanism (a shared "stop requested" signal that long-running work
+  checks between units), so it lives in `src/shared/` and later commands reuse it.
+
+**A hard abort loses at most the `parallelism` mails in flight.** The cursor only advances
+past finished mails, so the next run processes those mails again.
+
+**Upload is not atomic.** RAGFlow's upload call takes no metadata, so a mail needs three
+calls: upload, set `meta_fields`, start parsing. An abort can therefore leave a document
+without metadata, or one that was never parsed. **Every run (incremental and full) starts
+with a repair step**:
+1. delete documents without metadata (the document list can return exactly those:
+   `return_empty_metadata=true`);
+2. start parsing for documents that were never started.
+
+The mail document is uploaded before its attachments.
 
 The command does not wait for RAGFlow to finish parsing. `mail status` shows progress.
 Errors are isolated per mail and summarised at the end; the exit code is non-zero if
@@ -344,10 +363,17 @@ For the user's assistants, tried first on the sandbox:
 
 ## 11. Open points / risks
 
-- **"Does this Message-ID already exist?"** Incremental sync must answer this without
-  listing the whole dataset. To verify at milestone 1: whether the document list API
-  accepts a metadata filter (`message_id = X`). If it does not, **discuss with the user
-  before choosing a fallback** (e.g. listing the dataset once per run).
+- **"Does this Message-ID already exist?"** Verified on the sandbox (2026-11-17):
+  - `GET /datasets/{id}/documents?metadata={"message_id":["<a>","<b>"]}` returns
+    exactly the matching documents. Values within a key are OR-ed, keys are AND-ed, and
+    matching is exact.
+  - So several IDs can be checked per request.
+  - The similar-looking `metadata_condition` query parameter is validated but **ignored**
+    by this endpoint.
+  - Risk: the server loads the whole dataset's metadata for each such request
+    (`handler/document.go` `applyDocumentMetadataFilter`). Speed on large datasets must
+    be measured. If it is too slow, discuss with the user before choosing an
+    alternative.
 - **Volume**: tens of thousands of documents per dataset; upload/parse throughput and
   listing speed for a full sync need watching.
 - **Long mails**: later chunks lose the header context. Check whether name weighting is

@@ -1,0 +1,29 @@
+# Joint configuration for all feeder commands.
+#
+# Copy to config.yaml (gitignored) and adapt. Location can also be set with
+# $RAG_CONFIG. Relative paths are relative to this file; ~ is the home dir.
+#
+# Secrets are never written here. A secret reference is one of
+#   { keyring: <key> }                 # desktop keyring, service "rag"; prompts once if missing
+#   { keyring: <key>, file: <path> }   # keyring first, then the file's first line
+#   { file: <path> }                   # only the file's first line
+
+# Shared by all commands.
+ragflow:
+  base_url: https://ragflow.qis.rwth-aachen.de
+  api_key: { keyring: ragflow_api_key }
+  # timeout: 120          # seconds per request
+
+# The `mail` command (not implemented yet; see PLAN.md §4 and §6).
+mail:
+  parallelism: 4
+  accounts:
+    example:
+      host: imap.example.org
+      username: alice@example.org
+      exclude_folders: [Spam, Trash]
+  datasets:
+    example:
+      name: "Mail – example"
+      sources:
+        - { account: example }
