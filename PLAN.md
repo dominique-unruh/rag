@@ -1,0 +1,359 @@
+# Plan: feeding personal sources into RAGFlow
+
+## 1. Goal and ground rules
+
+RAGFlow (v1.0.0, https://ragflow.qis.rwth-aachen.de) does the indexing, retrieval and
+chat. It runs on the k8s server, which is managed outside this repo.
+
+This repo contains **feeder commands**. Each command reads one kind of source and keeps
+RAGFlow datasets in sync with it through the HTTP API. The first command is **`mail`**
+(IMAP). Later ones (documents/notes folders, Zulip, …) are independent commands, planned
+when we get to them.
+
+- **TypeScript**, Node ≥ 22, strict mode.
+- **Written from scratch.** `old/` is an archive. Reusing an idea from it is asked about
+  first, not assumed.
+- **Sync is run by hand.** It must be safe to repeat and safe to abort at any point.
+- **Real data is only touched by the user.** The user runs the feeder on their own
+  machine, with their own RAGFlow key and mail credentials. Development and tests use
+  only fake mail on a local IMAP server and the RAGFlow **sandbox** account
+  (credentials in `secrets/`).
+
+## 2. Repository layout
+
+```
+package.json  tsconfig.json  eslint.config.js  vitest.config.ts
+config.example.yaml          # committed; real config.yaml is gitignored
+src/
+  shared/                    # clean, general APIs used by several commands
+  mail/                      # the `mail` command
+  <later: documents/, zulip/, …>
+test/
+  shared/  mail/             # mirrors src/
+  fixtures/mail/             # fake mails only
+  imap-server/               # run + seed a local Dovecot for integration tests
+```
+
+- `src/<command>/` may import `src/shared/` but no other command.
+- `src/shared/` imports no command.
+- Both rules are enforced by ESLint.
+- **`src/shared` is a designed API, not a utils drawer.** Something goes in only once it
+  is a real, general concept (e.g. "a RAGFlow dataset", "a sync target", "secret
+  resolution"). It gets a clean interface and its own tests. Command-specific special
+  cases stay in the command. When two commands seem to need the same helper, the
+  generalisation is designed (and discussed) first.
+
+Expected shared modules, to be refined while building `mail`:
+- `ragflow/`: typed API client for datasets, documents, upload, metadata, parsing and
+  listing.
+- `config`: loading and validating the joint config file.
+- `secrets`: resolving credentials.
+- `sync`: the generic "make the dataset match this set of items" engine (§6.5). It is
+  meant to work for any source, not only mail.
+
+## 3. Libraries (proposed)
+
+| Need | Library |
+|---|---|
+| IMAP | `imapflow` |
+| MIME parsing | `postal-mime` |
+| HTML → Markdown | `turndown` (+ GFM plugin) |
+| Archives | `yauzl` (zip); others: see §6.3 |
+| mail-link generation | `mail-link` (the user's npm package) |
+| Config | `yaml` + `zod` |
+| Keyring | `@napi-rs/keyring` |
+| CLI | `commander` |
+| Tests | `vitest`; `tsx` to run without a build step |
+
+## 4. Configuration: one file, one section per command
+
+```yaml
+ragflow:                       # shared by all commands
+  base_url: https://ragflow.qis.rwth-aachen.de
+  api_key: { keyring: ragflow_api_key }   # or { file: secrets/ragflow-sandbox-api-key }
+
+mail:                          # only read by the mail command
+  parallelism: 4
+  accounts:
+    unruh-de:   { host: imap.ionos.de, username: dominique@unruh.de,
+                  exclude_folders: [Spam, Papierkorb] }
+    centroid:   { host: centroid.qis.rwth-aachen.de, username: unruh }
+    rwth:       { host: mail.rwth-aachen.de, username: ja466310@cs.rwth-aachen.de,
+                  exclude_folders: [Spam, Deleted Items, Trash] }
+    qis-office: { host: mail.rwth-aachen.de, username: fkt_qis-office@informatik.rwth-aachen.de,
+                  exclude_folders: [Spam, Deleted Items, Trash] }
+    ut:         { host: outlook.office365.com, username: unruh@ut.ee, auth: xoauth2,
+                  exclude_folders: [Deleted Items, Junk Email] }
+  datasets:
+    private: { name: "Mail – privat",
+               sources: [ { account: unruh-de },
+                          { account: centroid, folders: ["unruh-de", "unruh-de/**"] } ] }
+    rwth:    { name: "Mail – RWTH", sources: [ { account: rwth }, { account: qis-office } ] }
+    ut:      { name: "Mail – UT",   sources: [ { account: ut } ] }
+
+# documents: …, zulip: …   (later commands)
+```
+
+- Each command validates only its own section plus `ragflow`. Unknown top-level sections
+  are allowed; unknown keys inside a known section are errors.
+- **Datasets and accounts are separate layers.** Any account or folder can go to any
+  dataset, and extending this is a config edit.
+- Datasets live in the API key owner's **own** workspace (agentic chat breaks on
+  team-shared datasets, §9). They are found by name. `--create` creates a missing one.
+- **A dataset belongs to the feeder.** The feeder may delete any document in it that it
+  does not recognise.
+- The test config (`test/config.yaml`) points at the local Dovecot and the sandbox.
+
+## 5. Credentials
+
+- Resolution order:
+  1. the keyring;
+  2. an optional file;
+  3. an interactive prompt (TTY only), whose answer is then stored in the keyring.
+- `--reauth` re-asks for stored secrets.
+- Microsoft 365 (UT) uses OAuth2 XOAUTH2:
+  - first login is interactive in the browser;
+  - the refresh token is stored owner-only;
+  - it is refreshed silently on later runs.
+- Secrets are never logged.
+- Detailed design (keyring service and key names, token storage location) is decided at
+  milestone 1/6. The user wants the same *behaviour* as before; whether to keep the old
+  keyring entry names (so stored passwords keep working) is a question to ask then.
+
+## 6. The `mail` command
+
+### 6.1 Subcommands
+
+```
+mail sync [--full] [--dataset D] [--account A] [--folder F] [--since DATE]
+          [--limit N] [--dry-run] [--create]
+mail status [--dataset D]        # documents per dataset, parse progress, failures
+mail render <file.eml>           # print the generated document(s); for debugging
+```
+
+`--dry-run` shows what would be added, updated and deleted, without changing anything.
+
+### 6.2 One mail → one document (our own parser)
+
+Each mail becomes a **Markdown document with its inline images embedded**:
+
+```
+# <Subject>
+
+From: Anna Beispiel <anna@example.org>
+To: Bob Muster <bob@example.org>
+Cc: …
+Date: 2026-11-02 10:00 +0100
+Link: <mail-link URL>
+Attachments: raumplan.pdf, daten.zip (3 files), skizze.tex (not indexed)
+
+<body as Markdown; inline images as data: URIs>
+```
+
+- **Header block**: Subject, From, To, Cc, Date and the mail-link. These are what search
+  needs to see, because metadata is not indexed (§7). Display names stay in the text.
+- **Body**:
+  - `text/html` → Markdown (via turndown);
+  - otherwise `text/plain`;
+  - whitespace normalised.
+- **Quoted history** (earlier mails quoted in replies) is trimmed, because it duplicates
+  the earlier mail. It can be switched off per dataset. How aggressive the trimming is
+  gets decided on fixtures.
+- **Inline images** (`cid:` parts referenced from the HTML) are embedded as `data:`
+  URIs. RAGFlow's Markdown parser extracts them, and with **vision enhancement** enabled
+  on the dataset, qwen3-vl describes them. They are **not** separate documents.
+  - Vision enhancement is off by default; it is configured and verified on the sandbox at
+    milestone 2.
+  - Tiny images (tracking pixels, spacers, logos under a size threshold) are dropped.
+- **Remote images are always removed** (alt text kept). Otherwise RAGFlow's parser would
+  fetch them from the server, which means tracking pixels. Remote links (`<a href>`) stay
+  as text.
+- **Name**: `YYYY-MM-DD <subject> — <sender name>.md`, truncated. RAGFlow weights the
+  document name in full-text search.
+- **Forwarded mails** (`message/rfc822` parts) are rendered inline as a quoted section
+  with their own mini-header.
+
+### 6.3 Attachments → separate documents
+
+Every real attachment (not inline images) is listed in the mail's `Attachments:` line.
+In addition:
+
+- **Supported by RAGFlow** (PDF, DOCX, XLSX, PPTX, TXT, MD, HTML, CSV, JSON, EPUB,
+  images, …): uploaded as the original file, as its own document. Name:
+  `<filename> (<date> <subject>).<ext>`.
+- **Archives** (`.zip`; `.tar(.gz)`, `.7z` if a library makes it simple):
+  - unpacked by the feeder; each supported member becomes its own document, named
+    `daten.zip/inner.pdf (…)`;
+  - limits on nesting depth, member count and total unpacked size.
+- **Attached `.eml` / `.msg` files**: rendered like a mail (§6.2), as their own document.
+- **Unsupported types** are not uploaded. They are only named in the mail's attachment
+  line, marked "not indexed".
+- Size limit per attachment (configurable). Exact duplicates within one mail are skipped.
+
+### 6.4 Metadata (`meta_fields`)
+
+Mail documents:
+
+| Field | Type | Content |
+|---|---|---|
+| `kind` | string | `"mail"` |
+| `message_id` | string | bare Message-ID; if missing: `generated:<sha256 of raw mail>` |
+| `in_reply_to` | list | bare ids |
+| `references` | list | bare ids |
+| `thread_id` | string | best effort: first `References` id, else `In-Reply-To`, else own id. No merging of threads. |
+| `date` | string | `YYYY-MM-DD` (the only form RAGFlow's date filters handle) |
+| `datetime` | string | full ISO 8601 in UTC (`2026-11-02T09:00:00Z`), for exact ordering |
+| `from` | string | address only, lowercase |
+| `to`, `cc` | list | addresses only, lowercase |
+| `account` | list | config account ids where the mail was seen |
+| `folder` | list | `<account>/<folder>` where the mail was seen |
+| `flags` | list | e.g. `seen`, `flagged`, `answered` |
+| `list_id` | string | `List-Id` header, if any |
+| `attachments` | list | filenames (all, including not indexed ones) |
+| `source_url` | string | mail-link (via the `mail-link` package) |
+
+Attachment documents:
+- `kind: "attachment"` and `parent_message_id`;
+- `filename`, `content_type` and `sha256`;
+- copied from the parent mail: `thread_id`, `date`, `datetime`, `from`, `account`,
+  `folder`, `source_url`.
+
+Constraints (verified in the v1.0.0 code):
+- **Lists are fine**: filters match each element separately (`=`, `in`, `contains`, …).
+  `≠` and `not in` are unreliable on lists.
+- On saving, list elements are split at `,` `;` `|`. That is why addresses are stored
+  without display names.
+- Updating metadata does **not** re-embed (it only writes the metadata index), so flag
+  changes are cheap.
+
+### 6.5 Sync: two modes, RAGFlow is the source of truth
+
+What is in RAGFlow, and its `meta_fields`, is the truth about which mails are indexed.
+There is no local database of documents. The only local file is a small **cursor file**
+per dataset. It records how far incremental sync has read, nothing more.
+
+**Cursor file**: `~/.cache/rag/mail/<dataset>.json` (configurable). It is a pure
+cache: if it is wiped, the next run is a full one.
+- *Content:* per account/folder, the `UIDVALIDITY` and the highest UID whose mail is
+  completely processed.
+- *Writes:* atomic (temp file + rename).
+- *How it advances:* only past mails that are fully done. With parallel workers, it moves
+  to the highest UID below which everything is finished.
+- **Full sync never reads it.** It writes a new one from scratch at the end of a
+  successful run.
+- **Missing file**: the sync runs as a full sync (with a message saying so).
+- **Corrupt or unreadable file**: error, with the hint that `mail sync --full` rebuilds
+  it.
+- **Folder not in the file** (newly configured), or **`UIDVALIDITY` changed**: that
+  folder is read completely. Message-IDs already in the dataset are skipped.
+
+The two modes:
+
+- **Incremental** (default):
+  - Per folder, fetch `UID > cursor`. That includes mails moved into the folder, because
+    they get new UIDs.
+  - Skip Message-IDs that already exist in the dataset. If this folder or account is new
+    for that mail, only PATCH `folder`/`account`.
+  - Never deletes. Flag changes and removals are only picked up by a full sync.
+- **Full** (`--full`):
+  - List every mail (UID, Message-ID, flags) in every source folder of the dataset, plus
+    every document in the dataset.
+  - Add what is missing.
+  - PATCH metadata that differs (flags, folders).
+  - Delete documents whose mail is gone. Also delete documents the feeder does not
+    recognise (e.g. no valid `kind`/`message_id`, or left half-done by an aborted run).
+
+**Processing is streamed, one mail at a time**, with `parallelism` workers (default 4):
+fetch → render → upload → set metadata → trigger parsing. The mail is done at that point.
+**Aborting loses at most the `parallelism` mails in flight.** A half-finished mail (e.g.
+uploaded but no metadata yet) is cleaned up by the next full sync. The mail document is
+uploaded before its attachments.
+
+The command does not wait for RAGFlow to finish parsing. `mail status` shows progress.
+Errors are isolated per mail and summarised at the end; the exit code is non-zero if
+anything failed.
+
+## 7. Facts about RAGFlow v1.0.0 the design relies on
+
+- **Metadata is not indexed.** Full-text and vector search see only the document text.
+  So anything to be found by search must be in the text; metadata is for filtering,
+  navigation and citations.
+- **Hybrid search is keyword-gated** (vector hits are filtered by the full-text match),
+  hence the cross-language settings (§8).
+- **Agentic chat breaks on datasets owned by another workspace**: its tools use the chat
+  owner's index. Naive mode, `/retrieval` and MCP are fine.
+- **Chat citations show only the document name** and RAGFlow's own preview, not a URL.
+  The mail-link reaches the user in two ways: through the chunk text (header block), and
+  through `reference_metadata` (§8), which lets the model see `source_url` and cite it.
+- **Dates in filters**: only `YYYY-MM-DD` values compare as dates (hence `date` and
+  `datetime`).
+- **API quirks**:
+  - dataset creation needs `parse_type: 1` and `parser_id`;
+  - model/provider settings need the web session, not the API key.
+- **Not used: RAGFlow's built-in `.eml` parser.** Tested in the sandbox:
+  - HTML-only mails lose their body;
+  - attachments are merged into the mail's document;
+  - images are dropped;
+  - headers like Message-ID are discarded.
+- **Not used: RAGFlow's built-in IMAP connector.** It stores subject + body only, with no
+  metadata.
+
+## 8. Chat setup
+
+For the user's assistants, tried first on the sandbox:
+- **cross-language search** with German + English;
+- a prompt instruction to search in both languages and to answer in the question's
+  language;
+- **`reference_metadata: {include: true, fields: [source_url, from, date, …]}`**, plus a
+  prompt instruction to cite mails with their `source_url`;
+- the result is written up as a short how-to, or as a small command if the API covers all
+  of it.
+
+## 9. Testing (never real mail)
+
+- **Unit tests** on hand-written fake `.eml` fixtures. Cases:
+  - plain, HTML-only and multipart mails; RFC 2047 umlauts;
+  - inline `cid:` images, tracking pixels, remote images;
+  - Outlook/Thunderbird/Gmail quoting; forwarded mails;
+  - zip attachments, unsupported types, a missing Message-ID.
+- **IMAP integration**: a local Dovecot in the dev container, seeded from the fixtures.
+  Tests cover:
+  - incremental and full sync, abort mid-run then re-run;
+  - flag change, a mail moved between folders, a deleted mail;
+  - the same mail in two accounts of one dataset.
+- **End-to-end** only against the sandbox account, in a throwaway dataset that is deleted
+  afterwards. It checks upload, metadata, filters (date range, `references contains …`),
+  retrieval of image descriptions, and that a re-run changes nothing.
+
+## 10. Milestones
+
+1. **Scaffold + shared core**:
+   - package, lint boundaries, tests;
+   - `shared/config`, `shared/secrets`, `shared/ragflow`, with a sandbox smoke test.
+2. **Render**: fixtures → Markdown + metadata (`mail render`). Upload a few to the sandbox
+   and verify inline images with vision enhancement, filters, and how citations look.
+3. **IMAP**: Dovecot test server, connection, folder rules, listing, fetching.
+4. **Sync**: `shared/sync` + `mail sync` (incremental/full, streamed, abortable),
+   `--dry-run`, `status`.
+5. **Attachments and archives** (§6.3).
+6. **OAuth2** for UT. Unit-tested with a mocked token endpoint; the real login is done by
+   the user.
+7. **First real run (user)**: one dataset, `--dry-run`, then `--since <recent date>`.
+   Check in RAGFlow and the chat, then run the full history, then the other datasets.
+8. **Chat setup** (§8).
+
+## 11. Open points / risks
+
+- **"Does this Message-ID already exist?"** Incremental sync must answer this without
+  listing the whole dataset. To verify at milestone 1: whether the document list API
+  accepts a metadata filter (`message_id = X`). If it does not, **discuss with the user
+  before choosing a fallback** (e.g. listing the dataset once per run).
+- **Volume**: tens of thousands of documents per dataset; upload/parse throughput and
+  listing speed for a full sync need watching.
+- **Long mails**: later chunks lose the header context. Check whether name weighting is
+  enough; otherwise a larger chunk size for mail datasets.
+- **Vision enhancement** cost and speed on ghost for mails with many images.
+- **Quote trimming** heuristics: tune on fixtures; false trimming loses content.
+- **Encrypted mail** (S/MIME/PGP): skipped, with a note in the text. Signatures are
+  ignored.
+- **Calendar invites** (`.ics`): handled as text attachments unless fixtures suggest more.
