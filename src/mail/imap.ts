@@ -106,8 +106,9 @@ export class ImapSession {
    */
   async listMessages(path: string, afterUid = 0): Promise<MessageSummary[]> {
     const box = await this.openFolder(path);
-    // An empty folder, or nothing new: "N:*" would otherwise match the last message.
-    if (box.exists === 0 || box.uidNext <= afterUid + 1) return [];
+    if (box.exists === 0) return [];
+    // Deliberately no shortcut via UIDNEXT: it is only informational, and some
+    // servers report it inaccurately. Asking for the actual UIDs is one round trip.
     const messages = await this.client.fetchAll(`${afterUid + 1}:*`, { uid: true, flags: true, envelope: true }, { uid: true });
     return messages
       // "N:*" always includes the highest UID, even if it is below N.
