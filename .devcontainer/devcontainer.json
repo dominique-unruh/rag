@@ -1,20 +1,22 @@
 {
   "image": "ubuntu:24.04",
   "remoteUser": "dev",
-  // test comment...
+  "workspaceMount": "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind",
+  "workspaceFolder": "${localWorkspaceFolder}",
   "features": {
     "./features/user": {
       "username": "dev"
     },
-    "ghcr.io/hwaien/devcontainer-features/match-host-time-zone": {},
-    "./features/claude": {
-      "dangerousPermissions": true
-    },
     "./features/apt": {
-      "packages": ""
+      "packages": "git dovecot-imapd"
     },
-    "./features/caveman": {
-      "mode": "ultra"
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    },
+    "./features/timezone": {
+      "timezone": ""
     }
-  }
+  },
+  "postCreateCommand": "touch ~/.devcontainer-config-created",
+  "postStartCommand": "touch ~/.devcontainer-config-started"
 }
