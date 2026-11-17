@@ -14,16 +14,31 @@ ragflow:
   api_key: { keyring: ragflow_api_key }
   # timeout: 120          # seconds per request
 
-# The `mail` command (not implemented yet; see PLAN.md §4 and §6).
+# The `mail` command (see PLAN.md §4 and §6; `mail sync` is not implemented yet).
 mail:
-  parallelism: 4
+  # parallelism: 4                       # mails processed at once (= most a hard abort can lose)
+  # mail_link_base: https://qis.rwth-aachen.de/people/unruh/tools/mail-link/
+  # cache_dir: ~/.cache/rag/mail         # incremental-sync cursors (pure cache)
+
+  # How to reach each mailbox. Folder paths are always written with "/".
   accounts:
     example:
       host: imap.example.org
       username: alice@example.org
-      exclude_folders: [Spam, Trash]
+      # port: 993                        # default 993 (tls) / 143
+      # security: tls                    # tls | starttls | none (none: local tests only)
+      # auth: password                   # password | plain | login | xoauth2
+      # password: { keyring: "imap:imap.example.org:alice@example.org" }   # this is the default
+      exclude_folders: [Spam, Trash]     # globs: * within a level, ** across levels
+
+  # Where mail goes. Each source picks folders of one account.
   datasets:
     example:
-      name: "Mail – example"
+      name: "Mail – example"             # RAGFlow dataset name (in the key owner's workspace)
       sources:
-        - { account: example }
+        - { account: example }           # folders: ["**"] by default
+        # - { account: other, folders: ["unruh-de", "unruh-de/**"], exclude_folders: ["**/Spam"] }
+      # quotes: trim-if-parent-known     # trim-if-parent-known | trim | keep
+      # excerpt: { target: 800, min: 200, max: 1000 }   # parent excerpt when trimming
+      # min_image_bytes: 4096            # smaller inline images are dropped
+      # vision: true                     # describe images with the vision model
