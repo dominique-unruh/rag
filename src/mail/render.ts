@@ -18,13 +18,45 @@ export interface MailLocation {
   folder: string;
 }
 
+/**
+ * What to do with quoted history at the end of a reply (PLAN.md §6.2):
+ *  - `trim-if-parent-known`: trim (keeping an excerpt of the parent) only if
+ *    the mail replied to is already indexed; otherwise keep everything, since
+ *    the quote may be the only copy of earlier mails;
+ *  - `trim`: always trim (keeping the excerpt);
+ *  - `keep`: never trim.
+ */
+export type QuoteMode = "trim-if-parent-known" | "trim" | "keep";
+export const QUOTE_MODES: readonly QuoteMode[] = ["trim-if-parent-known", "trim", "keep"];
+
 export interface RenderContext {
   locations: MailLocation[];
   /** Raw IMAP flags, e.g. `\Seen`, `$Forwarded`. */
   flags: string[];
   /** Landing page for mail-links, e.g. https://qis.rwth-aachen.de/people/unruh/tools/mail-link/ */
   mailLinkBase: string;
-  body?: BodyOptions;
+  /** Default `trim-if-parent-known`. */
+  quotes?: QuoteMode;
+  /**
+   * Whether the mail's parent (its first In-Reply-To id) is already in the
+   * dataset. Supplied by the sync; undefined means "unknown" and counts as no.
+   */
+  parentKnown?: boolean;
+  /** Image threshold and excerpt length; `trimQuotes` is decided from `quotes`. */
+  body?: Omit<BodyOptions, "trimQuotes">;
+}
+
+/** Whether to trim the quoted history of `mail` under `context`. */
+export function shouldTrimQuotes(mail: ParsedMail, context: RenderContext): boolean {
+  switch (context.quotes ?? "trim-if-parent-known") {
+    case "keep":
+      return false;
+    case "trim":
+      return true;
+    case "trim-if-parent-known":
+      // Without In-Reply-To we cannot tell what is quoted, so keep it.
+      return mail.inReplyTo.length > 0 && context.parentKnown === true;
+  }
 }
 
 export interface MailDocument {
@@ -62,7 +94,7 @@ export function renderParsedMail(mail: ParsedMail, raw: Uint8Array, context: Ren
 
   const body = mail.encrypted
     ? "[This mail is encrypted; its content is not indexed.]"
-    : renderBody(mail.html, mail.text, inline, context.body).markdown;
+    : renderBody(mail.html, mail.text, inline, { ...context.body, trimQuotes: shouldTrimQuotes(mail, context) }).markdown;
 
   return {
     name: documentName(mail),

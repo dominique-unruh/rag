@@ -156,9 +156,28 @@ Attachments: raumplan.pdf, daten.zip (3 files), skizze.tex (not indexed)
   - `text/html` → Markdown (via turndown);
   - otherwise `text/plain`;
   - whitespace normalised.
-- **Quoted history** (earlier mails quoted in replies) is trimmed, because it duplicates
-  the earlier mail. It can be switched off per dataset. How aggressive the trimming is
-  gets decided on fixtures.
+- **Quoted history** (earlier mails quoted at the end of a reply). Setting `quotes:` per
+  dataset:
+  - `trim-if-parent-known` (default): trim only if the mail replied to (`In-Reply-To`)
+    is already in the dataset. Otherwise, or without `In-Reply-To`, keep the whole
+    quote. Mails you were added to late, whose history exists only as a quote, are
+    therefore not lost.
+  - `trim`: always trim.
+  - `keep`: never trim.
+
+  When trimming, an **excerpt of the direct parent** stays, so short replies ("ok, at
+  3pm") remain understandable and findable:
+  - only the top quote level (the mail replied to, not older ancestors), from its
+    start, cut at a line or sentence boundary;
+  - marked as an excerpt, with the attribution line;
+  - **adaptive length**: target 800 characters for own text plus excerpt, excerpt at
+    least 200 and at most 1000 characters (configurable). Reply and excerpt then land in
+    the same chunk.
+
+  Interleaved replies (own text between quotes) are never trimmed. Forwarded mails are
+  content, not quotes, and are never trimmed.
+- Mails are rendered once. If the parent arrives later, the reply keeps its full quote
+  (duplication, not loss).
 - **Inline images** (`cid:` parts referenced from the HTML) are embedded as `data:`
   URIs. RAGFlow's Markdown parser extracts them, and with **vision enhancement** enabled
   on the dataset, qwen3-vl describes them. They are **not** separate documents.

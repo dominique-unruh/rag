@@ -10,32 +10,32 @@
  *  2. **Inline images** (`cid:` references) are embedded as `data:` URIs, so
  *     RAGFlow can extract them (and describe them, if vision enhancement is on).
  *     Tiny images (spacers, tracking pixels, small logos) are dropped.
- *  3. **Quoted history at the end** (the earlier mails a reply quotes) is
- *     trimmed, because those mails are indexed on their own. Quotes with
- *     the author's own text after them (interleaved replies) are kept, since
- *     there they are needed to understand the reply.
+ *  3. **Quoted history at the end** is trimmed if the caller asks for it
+ *     (the decision depends on whether the parent mail is indexed; see
+ *     render.ts). An excerpt of the direct parent is kept (quotes.ts).
+ *     Interleaved quotes (own text after them) are always kept.
  */
 import { parseHTML } from "linkedom";
 import TurndownService from "turndown";
 import type { MailPart } from "./parse.ts";
+import { type ExcerptOptions, splitTextQuote, withParentExcerpt } from "./quotes.ts";
 
 export interface BodyOptions {
-  /** Trim trailing quoted history (default true). */
+  /** Trim trailing quoted history, keeping an excerpt of the parent (default false). */
   trimQuotes?: boolean;
+  /** Length of the parent excerpt when trimming. */
+  excerpt?: ExcerptOptions;
   /** Inline images smaller than this many bytes are dropped (default 4096). */
   minImageBytes?: number;
 }
 
 export interface RenderedBody {
   markdown: string;
-  /** True if quoted history was removed. */
+  /** True if quoted history was trimmed. */
   quoteTrimmed: boolean;
   /** Content-IDs of the inline images that were embedded. */
   embeddedImages: string[];
 }
-
-/** Placeholder text inserted where quoted history was removed. */
-export const QUOTE_OMITTED = "[Earlier messages quoted here were omitted.]";
 
 export function renderBody(
   html: string | undefined,
@@ -43,13 +43,12 @@ export function renderBody(
   inline: Map<string, MailPart>,
   options: BodyOptions = {},
 ): RenderedBody {
-  const trimQuotes = options.trimQuotes ?? true;
   const minImageBytes = options.minImageBytes ?? 4096;
-  if (html?.trim()) return renderHtml(html, inline, trimQuotes, minImageBytes);
+  if (html?.trim()) return renderHtml(html, inline, options, minImageBytes);
   const plain = normaliseText(text ?? "");
-  if (!trimQuotes) return { markdown: plain, quoteTrimmed: false, embeddedImages: [] };
-  const trimmed = trimTextQuotes(plain);
-  return { markdown: trimmed.text, quoteTrimmed: trimmed.trimmed, embeddedImages: [] };
+  const split = options.trimQuotes ? splitTextQuote(plain) : undefined;
+  if (!split) return { markdown: plain, quoteTrimmed: false, embeddedImages: [] };
+  return { markdown: withParentExcerpt(split.own, split.quoted, options.excerpt), quoteTrimmed: true, embeddedImages: [] };
 }
 
 // ---------------------------------------------------------------------------
@@ -68,19 +67,18 @@ const QUOTE_CONTAINERS = ["div.gmail_quote", "blockquote[type='cite']", "div.moz
 /** Outlook desktop: a div with a top border introduces the quoted header block. */
 const OUTLOOK_SEPARATOR = /border-top\s*:\s*solid\s+#(E1E1E1|B5C4DF)/i;
 
-function renderHtml(html: string, inline: Map<string, MailPart>, trimQuotes: boolean, minImageBytes: number): RenderedBody {
+function renderHtml(html: string, inline: Map<string, MailPart>, options: BodyOptions, minImageBytes: number): RenderedBody {
   const { document } = parseHTML(`<!doctype html><html><body>${extractBody(html)}</body></html>`);
   const body = document.body;
   for (const el of body.querySelectorAll("script, style, head, meta, title, noscript, link")) el.remove();
 
   const embeddedImages = rewriteImages(body, inline, minImageBytes);
-  let quoteTrimmed = false;
-  if (trimQuotes) quoteTrimmed = trimHtmlQuotes(document, body);
+  const removed = options.trimQuotes ? removeTrailingQuote(document, body) : undefined;
 
-  // The "omitted" note is added after conversion, so turndown cannot escape it.
-  let markdown = tidyMarkdown(turndown().turndown(body.innerHTML));
-  if (quoteTrimmed) markdown = `${markdown}\n\n${QUOTE_OMITTED}`;
-  return { markdown, quoteTrimmed, embeddedImages };
+  const own = toMarkdown(body.innerHTML);
+  if (removed === undefined) return { markdown: own, quoteTrimmed: false, embeddedImages };
+  // The excerpt and markers are added after conversion, so turndown cannot escape them.
+  return { markdown: withParentExcerpt(own, toMarkdown(removed), options.excerpt), quoteTrimmed: true, embeddedImages };
 }
 
 /** The content of `<body>` if the HTML is a full document; otherwise the HTML itself. */
@@ -126,20 +124,21 @@ function approxDataUriBytes(uri: string): number {
 }
 
 /**
- * Remove trailing quoted history. Returns true if something was removed.
+ * Remove trailing quoted history and return the removed HTML (in document
+ * order), or undefined if there is none.
  *
  * Two kinds of markers: "cut from here" markers (Outlook) remove the marker and
  * everything after it; quote containers (Gmail/Thunderbird/Apple) are removed
  * only if nothing but whitespace follows them, so interleaved replies survive.
  */
-function trimHtmlQuotes(document: Document, body: HTMLElement): boolean {
+function removeTrailingQuote(document: Document, body: HTMLElement): string | undefined {
   const cut = firstMatch(body, CUT_FROM_HERE) ?? [...body.querySelectorAll("div")].find((d) => OUTLOOK_SEPARATOR.test(d.getAttribute("style") ?? ""));
   if (cut) {
     // Outlook often puts an <hr> right before the header block.
     const prev = previousElement(cut);
-    removeFromHere(cut, body);
+    const removed = removeFromHere(cut, body);
     if (prev?.tagName === "HR") prev.remove();
-    return true;
+    return removed;
   }
   for (const selector of QUOTE_CONTAINERS) {
     const candidates = [...body.querySelectorAll(selector)];
@@ -147,12 +146,13 @@ function trimHtmlQuotes(document: Document, body: HTMLElement): boolean {
     for (const quote of candidates.reverse()) {
       if (!quote.isConnected || !onlyWhitespaceAfter(document, body, quote)) continue;
       const attribution = attributionBefore(quote);
+      const removed = (attribution ? attribution.outerHTML : "") + quote.outerHTML;
       quote.remove();
       attribution?.remove();
-      return true;
+      return removed;
     }
   }
-  return false;
+  return undefined;
 }
 
 function firstMatch(root: HTMLElement, selectors: string[]): Element | undefined {
@@ -163,14 +163,23 @@ function firstMatch(root: HTMLElement, selectors: string[]): Element | undefined
   return undefined;
 }
 
-/** Remove `node`, its following siblings, and the following siblings of every ancestor below `root`. */
-function removeFromHere(node: Element, root: HTMLElement): void {
+/**
+ * Remove `node`, its following siblings, and the following siblings of every
+ * ancestor below `root`. Returns the removed content as HTML in document order.
+ */
+function removeFromHere(node: Element, root: HTMLElement): string {
+  const removed: string[] = [node.outerHTML];
   let current: Node | null = node;
   while (current && current !== root) {
-    while (current.nextSibling) current.nextSibling.remove();
+    while (current.nextSibling) {
+      const sibling: ChildNode = current.nextSibling;
+      removed.push(sibling.nodeType === 1 ? (sibling as Element).outerHTML : (sibling.textContent ?? ""));
+      sibling.remove();
+    }
     current = current.parentNode;
   }
   node.remove();
+  return removed.join("");
 }
 
 function previousElement(node: Element): Element | null {
@@ -202,49 +211,21 @@ function attributionBefore(quote: Element): Element | null {
   if (!prev) return null;
   if (prev.classList.contains("moz-cite-prefix") || prev.classList.contains("gmail_attr")) return prev;
   const text = prev.textContent?.trim() ?? "";
-  return ATTRIBUTION.test(text) && text.length < 300 ? prev : null;
+  return /(wrote|schrieb|a écrit)\b.*:\s*$/i.test(text) && text.length < 300 ? prev : null;
 }
 
-
-function turndown(): TurndownService {
+function toMarkdown(html: string): string {
   const service = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced", bulletListMarker: "-" });
   // Links whose text is the URL itself read better as the bare URL.
   service.addRule("bareLinks", {
     filter: (node) => node.nodeName === "A" && node.getAttribute("href") === node.textContent,
     replacement: (content) => content,
   });
-  return service;
+  return tidy(service.turndown(html));
 }
 
 /** Collapse runs of blank lines and trim trailing whitespace per line. */
-function tidyMarkdown(md: string): string {
-  return md
-    .split("\n")
-    .map((l) => l.replace(/[ \t\u00a0]+$/, ""))
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
-// ---------------------------------------------------------------------------
-// Plain text
-
-/**
- * Attribution lines that introduce a quote, in the languages that occur in
- * the mailboxes (English, German) plus a generic "<date> … <address>:" form.
- */
-const ATTRIBUTION =
-  /^(on\b.*\bwrote:|am\b.*\bschrieb\b.*:|.*\bschrieb\b.*:|.*\bwrote:|le\b.*\ba écrit\s*:|-+\s*(original message|ursprüngliche nachricht|originalnachricht)\s*-+)$/i;
-
-/**
- * Outlook plain-text reply header: "From:/Von:" followed by "Sent:/Gesendet:".
- * Deliberately not "Date:": Gmail's *forward* block uses "From:/Date:", and a
- * forwarded mail is new content that must be kept.
- */
-const OUTLOOK_TEXT_HEADER = /^(from|von):\s/i;
-const OUTLOOK_TEXT_SENT = /^(sent|gesendet):\s/i;
-
-function normaliseText(text: string): string {
+function tidy(text: string): string {
   return text
     .replace(/\r\n?/g, "\n")
     .split("\n")
@@ -254,42 +235,4 @@ function normaliseText(text: string): string {
     .trim();
 }
 
-/**
- * Remove a trailing quote block ("> …" lines at the end) together with its
- * attribution line, or an Outlook-style "From:/Sent:" header and everything
- * after it. Interleaved quotes (own text after them) are kept.
- */
-export function trimTextQuotes(text: string): { text: string; trimmed: boolean } {
-  const lines = text.split("\n");
-
-  // Outlook style: "-----Original Message-----" or "From: …" + "Sent: …" ends the reply.
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]?.trim() ?? "";
-    const outlookHeader = OUTLOOK_TEXT_HEADER.test(line) && OUTLOOK_TEXT_SENT.test(lines[i + 1]?.trim() ?? "");
-    const separator = /^-+\s*(original message|ursprüngliche nachricht|originalnachricht)\s*-+$/i.test(line);
-    if ((outlookHeader || separator) && i > 0) {
-      return { text: finish(lines.slice(0, i)), trimmed: true };
-    }
-  }
-
-  // Classic style: a block of "> " lines (and blanks) at the very end.
-  let end = lines.length;
-  while (end > 0 && !lines[end - 1]?.trim()) end--;
-  let start = end;
-  while (start > 0 && (lines[start - 1]?.startsWith(">") || !lines[start - 1]?.trim())) start--;
-  const quoted = lines.slice(start, end).some((l) => l.startsWith(">"));
-  if (!quoted || start === 0) return { text, trimmed: false };
-  // Include the attribution line (possibly wrapped over two lines) right above the quote.
-  for (const span of [1, 2]) {
-    const candidate = lines.slice(start - span, start).join(" ").trim();
-    if (start - span >= 0 && ATTRIBUTION.test(candidate)) {
-      start -= span;
-      break;
-    }
-  }
-  return { text: finish(lines.slice(0, start)), trimmed: true };
-}
-
-function finish(lines: string[]): string {
-  return `${lines.join("\n").trim()}\n\n${QUOTE_OMITTED}`;
-}
+const normaliseText = tidy;
