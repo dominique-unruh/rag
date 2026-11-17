@@ -38,8 +38,11 @@ export interface RenderContext {
   /** Default `trim-if-parent-known`. */
   quotes?: QuoteMode;
   /**
-   * Whether the mail's parent (its first In-Reply-To id) is already in the
-   * dataset. Supplied by the sync; undefined means "unknown" and counts as no.
+   * Whether the mail's parent (its first In-Reply-To id) is or will be indexed
+   * in this dataset: already in RAGFlow, or in one of the dataset's IMAP
+   * source folders. Supplied by the sync, which knows both sets before it
+   * uploads anything, so the result does not depend on processing order.
+   * Undefined means "unknown" and counts as no.
    */
   parentKnown?: boolean;
   /** Image threshold and excerpt length; `trimQuotes` is decided from `quotes`. */

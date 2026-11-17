@@ -159,9 +159,18 @@ Attachments: raumplan.pdf, daten.zip (3 files), skizze.tex (not indexed)
 - **Quoted history** (earlier mails quoted at the end of a reply). Setting `quotes:` per
   dataset:
   - `trim-if-parent-known` (default): trim only if the mail replied to (`In-Reply-To`)
-    is already in the dataset. Otherwise, or without `In-Reply-To`, keep the whole
-    quote. Mails you were added to late, whose history exists only as a quote, are
-    therefore not lost.
+    **is or will be indexed in this dataset**, i.e. it is already in RAGFlow *or* in
+    one of the dataset's IMAP source folders. Otherwise, or without `In-Reply-To`, keep
+    the whole quote. Mails you were added to late, whose history exists only as a
+    quote, are therefore not lost.
+    - The sync gets the server-side set of Message-IDs before uploading anything: a
+      full sync lists all of them anyway; an incremental sync fetches the headers of
+      all new mails first.
+    - So the order of processing (Sent before Inbox, a first import, …) does not
+      matter.
+    - Small risk: the parent is on the server but fails to upload. Then the reply is
+      trimmed while the parent is not yet indexed. The failed mail is retried on the
+      next run (the cursor does not advance past it).
   - `trim`: always trim.
   - `keep`: never trim.
 
