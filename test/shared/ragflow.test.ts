@@ -99,6 +99,18 @@ describe("Ragflow client", () => {
     expect(await file.text()).toBe("# hi");
   });
 
+  it("neutralises remote images in Markdown/HTML uploads, leaves other files alone", async () => {
+    const { ragflow, requests } = client([ok([{ id: "a", name: "m.md" }, { id: "b", name: "x.txt" }])]);
+    const md = "Hi ![pixel](https://t.example.org/p.gif)";
+    await ragflow.dataset("ds").upload([
+      { name: "m.md", data: new TextEncoder().encode(md) },
+      { name: "x.txt", data: new TextEncoder().encode(md) },
+    ]);
+    const files = (requests[0]?.body as FormData).getAll("file") as File[];
+    expect(await files[0]?.text()).toBe("Hi (image: pixel)");
+    expect(await files[1]?.text()).toBe(md);
+  });
+
   it("replaces metadata with PATCH meta_fields", async () => {
     const { ragflow, requests } = client([ok({})]);
     await ragflow.dataset("ds").setMetadata("doc", { kind: "mail", to: ["a@x", "b@x"] });

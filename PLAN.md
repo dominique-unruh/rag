@@ -196,6 +196,26 @@ Attachments: raumplan.pdf, daten.zip (3 files), skizze.tex (not indexed)
 - **Remote images are always removed** (alt text kept). Otherwise RAGFlow's parser would
   fetch them from the server, which means tracking pixels. Remote links (`<a href>`) stay
   as text.
+  - Verified in the RAGFlow v1.0.0 source: only the **HTML and Markdown parsers** fetch
+    remote images from document content. PDF, Office, EPUB and text never do. There is
+    no setting to turn the fetching off.
+  - Blocking RAGFlow's network access is not an option, because chat features such as
+    web search need it.
+  - Therefore **one shared final pass at the point of upload** (`src/shared/ragflow`,
+    applied by `Dataset.upload` to every `.md/.markdown/.mdx/.html/.htm` file):
+    - every image whose source is not a `data:` URI is replaced by its alt text;
+    - covered forms: Markdown inline and reference-style images, and `<img>` /
+      `<source>` / … tags;
+    - Markdown is parsed with a real CommonMark parser, not regular expressions;
+    - only the affected spans are changed, and other bytes (and the charset) stay as
+      they were.
+  - This covers our own mail documents (a plain-text mail can literally contain
+    `![x](https://…)`), HTML/Markdown attachments, and later commands.
+  - Observed on the sandbox (2026-11-18): RAGFlow did **not** actually load a remote
+    Markdown image (with or without vision enhancement). The cause is unknown; possibly
+    the pod has no outbound internet access. The pass stays as protection in case
+    that changes. `test/sandbox/remote-images.sandbox.test.ts` reports the server's
+    behaviour on every run.
 - **Name**: `YYYY-MM-DD <subject> — <sender name>.md`, truncated. RAGFlow weights the
   document name in full-text search.
 - **Forwarded mails** (`message/rfc822` parts) are rendered inline as a quoted section

@@ -11,6 +11,7 @@
  */
 import { z } from "zod";
 import { RagflowHttp, type HttpOptions, type Query } from "./http.ts";
+import { neutraliseRemoteImages, remoteImageFormat } from "./remote-images.ts";
 
 /** A metadata value: string, number, or a list of those (RAGFlow rejects booleans and nesting). */
 export type MetaScalar = string | number;
@@ -217,14 +218,21 @@ export class Dataset {
    * Upload files as new documents. Parsing is not started (see {@link startParsing}),
    * and metadata cannot be sent with the upload (see {@link setMetadata}).
    * Returns the created documents in upload order.
+   *
+   * HTML and Markdown files (by extension) always pass through
+   * {@link neutraliseRemoteImages} first: RAGFlow would otherwise download
+   * their remote images (tracking pixels). There is deliberately no way around
+   * this, so no caller can forget it.
    */
   async upload(files: UploadFile[]): Promise<DocumentInfo[]> {
     if (files.length === 0) return [];
     const form = new FormData();
     for (const f of files) {
-      // Copy into a fresh ArrayBuffer-backed view: Blob needs that, and it also
-      // decouples the request from later mutation of the caller's buffer.
-      form.append("file", new Blob([new Uint8Array(f.data)], { type: f.contentType ?? "application/octet-stream" }), f.name);
+      const format = remoteImageFormat(f.name);
+      // The copy into a fresh Uint8Array gives Blob the ArrayBuffer-backed view it
+      // needs and decouples the request from later changes to the caller's buffer.
+      const data = format ? neutraliseRemoteImages(f.data, format).data : f.data;
+      form.append("file", new Blob([new Uint8Array(data)], { type: f.contentType ?? "application/octet-stream" }), f.name);
     }
     const data = z.array(documentSchema).parse(
       await this.http.request("POST", `/datasets/${this.id}/documents`, undefined, { form }),
