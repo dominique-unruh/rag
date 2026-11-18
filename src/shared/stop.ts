@@ -45,20 +45,34 @@ export class StopController implements StopSignal {
 export interface InterruptOptions {
   /** Where the user-facing notices go; defaults to stderr. */
   write?: (message: string) => void;
+  /** SIGINTs this soon after the first one count as the same key press. Default 1 s. */
+  repeatWindowMs?: number;
+  /** Clock, for tests. */
+  now?: () => number;
 }
 
 /**
  * Install the two-stage Ctrl-C handling described above and return the signal.
  * Call the returned `dispose` when the long-running part is over, so a later
  * Ctrl-C behaves normally again.
+ *
+ * One Ctrl-C can arrive as several SIGINTs: the terminal signals the whole
+ * process group, and wrappers such as `npm run` and `tsx` relay the signal to
+ * their child as well. So signals right after the first one are ignored.
  */
 export function installInterruptHandler(options: InterruptOptions = {}): { signal: StopSignal; dispose: () => void } {
   const write = options.write ?? ((m: string) => process.stderr.write(m));
+  const now = options.now ?? Date.now;
+  const window = options.repeatWindowMs ?? 1000;
   const controller = new StopController();
+  let firstAt = 0;
   const onSigint = () => {
     if (!controller.requested) {
+      firstAt = now();
       controller.request();
       write("\nStopping after the items in progress are finished. Press Ctrl-C again to abort immediately.\n");
+    } else if (now() - firstAt < window) {
+      // The same key press, relayed by a parent process.
     } else {
       write("\nAborted. The next run repairs anything left half-done.\n");
       process.exit(130);

@@ -364,7 +364,15 @@ be overridden per run with `--parallelism N`.
 - **First Ctrl-C = graceful stop.** No new mails are started. The mails in flight are
   finished completely (upload, metadata, parse request), the cursor is written, and the
   run ends with a summary. Nothing half-done is left on the server.
+  During listing or comparing, the run ends at once without changing anything.
 - **Second Ctrl-C = hard abort.** Leftovers are handled by the repair step below.
+  SIGINTs within 1 s of the first count as the same key press: `npm run` and `tsx`
+  relay the terminal's signal, so one press arrives several times (seen in the first
+  real run).
+- **Progress:** phase messages, then a status line (in place on a terminal, every 30 s
+  otherwise) with mails done, attachments, failures and an estimate of the time left.
+  The cursor is also saved every minute during the run, so a hard abort costs at most a
+  minute of listing progress.
 - This is a general mechanism (a shared "stop requested" signal that long-running work
   checks between units), so it lives in `src/shared/` and later commands reuse it.
 

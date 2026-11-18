@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CorruptFileError } from "../../src/shared/files.ts";
-import { memoryLogger } from "../../src/shared/log.ts";
+import { type Logger, memoryLogger } from "../../src/shared/log.ts";
 import { StopController } from "../../src/shared/stop.ts";
 import { type MailConfig, mailConfigSchema } from "../../src/mail/config.ts";
 import { ImapSession } from "../../src/mail/imap.ts";
@@ -61,17 +61,17 @@ afterEach(async () => {
   await server.stop();
 });
 
-async function sync(mode: SyncMode, extra: Partial<SyncOptions> & { stop?: StopController } = {}): Promise<SyncReport> {
+async function sync(mode: SyncMode, extra: Partial<SyncOptions> & { stop?: StopController; log?: Logger } = {}): Promise<SyncReport> {
   const passwords: Record<string, string> = { alice: "a-secret", bob: "b-secret" };
   const sessions = new SessionPool(
     (accountId) => ImapSession.connect(config.accounts[accountId]!, { password: passwords[accountId]! }),
     3,
   );
-  const { stop, ...options } = extra;
+  const { stop, log, ...options } = extra;
   try {
     return await syncDataset(
       { datasetKey: "test", config, mode, dryRun: false, cursorFile, parallelism: 3, retryDelaysMs: [1, 1], ...options },
-      { dataset, sessions, stop: stop ?? new StopController(), log: memoryLogger() },
+      { dataset, sessions, stop: stop ?? new StopController(), log: log ?? memoryLogger() },
     );
   } finally {
     await sessions.closeAll();
@@ -308,6 +308,37 @@ describe("robustness", () => {
     const next = await sync("incremental");
     expect(next.repair.parsingStarted).toHaveLength(1);
     expect(dataset.byMessageId("parse@x")[0]!.status).toBe("COMPLETED");
+  });
+
+  it("saves the cursor during the run, so a hard abort loses little", async () => {
+    const uids = await seed(server, "alice", "INBOX", ["m1", "m2", "m3", "m4"].map((id) => ({ raw: mail(`${id}@x`, id, id) })));
+    let seenDuringRun: unknown;
+    dataset.afterUpload = (doc) => {
+      if (/\bm3\b/.test(doc.name)) seenDuringRun = JSON.parse(readFileSync(cursorFile, "utf8"));
+    };
+    await sync("full", { parallelism: 1, cursorSaveIntervalMs: 0 });
+    expect(seenDuringRun).toMatchObject({ folders: { alice: { INBOX: { lastUid: uids[1] } } } });
+  });
+
+  it("a stop while listing ends the run at once, changing nothing", async () => {
+    await seed(server, "alice", "INBOX", [{ raw: mail("s1@x", "s1", "s1") }]);
+    const stop = new StopController();
+    stop.request();
+    const r = await sync("full", { stop });
+    expect(r.stopped).toBe(true);
+    expect(dataset.docs.size).toBe(0);
+    expect(existsSync(cursorFile)).toBe(false);
+  });
+
+  it("reports progress on the status line and clears it at the end", async () => {
+    await seed(server, "alice", "INBOX", [{ raw: mail("p1@x", "p1", "p1") }, { raw: mail("p2@x", "p2", "p2") }]);
+    const statuses: (string | undefined)[] = [];
+    const log = memoryLogger();
+    const recording: Logger = { ...log, status: (m) => void statuses.push(m) };
+    await sync("full", { log: recording });
+    expect(log.lines.join("\n")).toMatch(/2 new mails, 0 already indexed/);
+    expect(statuses).toContain("[test] 2 of 2 new mails · 0 attachments");
+    expect(statuses.at(-1)).toBeUndefined();
   });
 
   it("respects --limit and leaves the rest for the next run", async () => {

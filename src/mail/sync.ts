@@ -26,6 +26,7 @@
  */
 import type { Logger } from "../shared/log.ts";
 import { runPool } from "../shared/pool.ts";
+import { formatCount, formatDuration, remainingMs } from "../shared/progress.ts";
 import { retry } from "../shared/retry.ts";
 import { type DocumentInfo, type MetaFields, RagflowError } from "../shared/ragflow/index.ts";
 import { type DatasetPort, type RepairReport, repairDataset } from "../shared/ragflow/maintenance.ts";
@@ -55,7 +56,12 @@ export interface SyncOptions {
   deletionSafety?: { count: number; share: number };
   /** Override the waits between retries of metadata/parse requests (mainly for tests). */
   retryDelaysMs?: readonly number[];
+  /** How often the cursor is saved during the run (default: every minute). */
+  cursorSaveIntervalMs?: number;
 }
+
+/** Saving the cursor during a run bounds what a hard abort costs: the next run re-lists from there. */
+const CURSOR_SAVE_INTERVAL_MS = 60_000;
 
 /** Waits before retrying a failed metadata or parse request. */
 const RETRY_DELAYS_MS = [2_000, 10_000];
@@ -128,6 +134,15 @@ export function skippedOf(doc: DocumentInfo): string[] {
 const LOOKUP_BATCH = 50;
 
 export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise<SyncReport> {
+  try {
+    return await runSync(options, deps);
+  } finally {
+    // Never leave a progress line behind for later output (e.g. an error message).
+    deps.log.status(undefined);
+  }
+}
+
+async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport> {
   const { config, datasetKey, dryRun } = options;
   const ds = config.datasets[datasetKey];
   if (!ds) throw new Error(`unknown dataset "${datasetKey}"`);
@@ -168,10 +183,14 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
   const next = mode === "incremental" && previous ? previous : Cursor.empty(options.cursorFile, datasetKey);
 
   // 3. Discovery.
+  const tag = `[${datasetKey}]`;
+  const started = Date.now();
+  log.info(`${tag} listing ${mode === "full" ? "all mails" : "new mails"} on the server…`);
   const groups = new Map<string, Group>();
   const progress = new Map<string, { account: string; path: string; uidValidity: string; tracker: FolderProgress }>();
   const listedFolders = new Set<string>();
   for (const source of ds.sources) {
+    if (deps.stop.requested) break;
     const account = config.accounts[source.account];
     if (!account) throw new Error(`unknown account "${source.account}"`);
     try {
@@ -179,7 +198,9 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
         for (const folder of selectFolders(await session.listFolders(), source, account)) {
           const key = `${source.account}\u0000${folder.path}`;
           if (listedFolders.has(key)) continue; // selected by two sources of the same account
+          if (deps.stop.requested) break;
           listedFolders.add(key);
+          log.status(`${tag} listing ${source.account}/${folder.name} (${listedFolders.size} folders, ${formatCount(report.listed)} mails so far)`);
           const state = await session.openFolder(folder.path);
           const known = previous?.get(source.account, folder.path);
           const after = mode === "incremental" && known && known.uidValidity === state.uidValidity ? known.lastUid : 0;
@@ -207,6 +228,10 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
     }
   }
   const serverIds = new Set([...groups.values()].flatMap((g) => (g.messageId ? [g.messageId] : [])));
+  log.status(undefined);
+  // Stopped while listing: nothing was changed yet, and the cursor stays as it is.
+  if (deps.stop.requested) return { ...report, stopped: true };
+  log.info(`${tag} ${formatCount(report.listed)} mails in ${listedFolders.size} folders listed (${formatDuration(Date.now() - started)}); comparing with RAGFlow…`);
 
   // 4. Compare with RAGFlow.
   const existing = new Map<string, DocumentInfo>();
@@ -243,11 +268,20 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
   } else {
     const wanted = new Set<string>(serverIds);
     for (const g of groups.values()) if (g.inReplyTo[0]) wanted.add(g.inReplyTo[0]);
-    for (const d of await lookup(dataset, [...wanted])) {
+    const lookups = await lookup(
+      dataset,
+      [...wanted],
+      (done, total) => log.status(`${tag} comparing with RAGFlow: ${formatCount(done)} of ${formatCount(total)} Message-IDs checked`),
+      deps.stop,
+    );
+    for (const d of lookups) {
       const id = d.metaFields["message_id"];
       if (typeof id === "string" && !existing.has(id)) existing.set(id, d);
     }
   }
+  log.status(undefined);
+  // Stopped while comparing: the comparison is incomplete, so do nothing with it.
+  if (deps.stop.requested) return { ...report, stopped: true };
   const parentKnown = (g: Group) => {
     const parent = g.inReplyTo[0];
     return parent !== undefined && (serverIds.has(parent) || existing.has(parent));
@@ -333,59 +367,45 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
   const finish = (g: Group) => {
     for (const s of g.sightings) progress.get(`${s.account}\u0000${s.folderPath}`)?.tracker.finish(s.uid);
   };
+  /** Write the cursor as far as every mail is finished (also during the run, so a hard abort loses little). */
+  const saveCursor = () => {
+    for (const p of progress.values()) next.set(p.account, p.path, { uidValidity: p.uidValidity, lastUid: p.tracker.safeUid });
+    if (!dryRun) next.save();
+  };
+  const isNew = (g: Group) => !(g.messageId && existing.has(g.messageId));
+  const newMails = [...groups.values()].filter(isNew).length;
+  const toProcess = Math.min(newMails, options.limit ?? Number.POSITIVE_INFINITY);
+  log.info(
+    `${tag} ${formatCount(newMails)} new ${newMails === 1 ? "mail" : "mails"}, ${formatCount(groups.size - newMails)} already indexed` +
+      (toProcess < newMails ? `; uploading ${formatCount(toProcess)} (--limit)` : ""),
+  );
+  const processStarted = Date.now();
+  let processed = 0;
+  let lastCursorSave = processStarted;
+  const showProgress = () => {
+    const eta = remainingMs(processed, toProcess, Date.now() - processStarted);
+    log.status(
+      `${tag} ${formatCount(processed)} of ${formatCount(toProcess)} new mails` +
+        ` · ${formatCount(report.attachmentsUploaded.length)} attachments` +
+        (report.updated.length ? ` · ${formatCount(report.updated.length)} updated` : "") +
+        (report.failed.length ? ` · ${formatCount(report.failed.length)} failed` : "") +
+        (eta === undefined ? "" : ` · ~${formatDuration(eta)} left`),
+    );
+  };
   const pool = await runPool(
     groups.values(),
     async (group) => {
-      const where = describe(group);
-      let doc = group.messageId ? existing.get(group.messageId) : undefined;
-      if (doc && group.messageId) {
-        if (mode === "full" && skippedOf(doc).length) doc = await retrySkipped(doc, group, where);
-        await updateLocations(doc, group.messageId, group.sightings);
-        finish(group);
-        return;
-      }
-      if (uploadSlots <= 0) {
-        report.skippedByLimit++;
-        return;
-      }
-      uploadSlots--;
-      const first = group.sightings[0];
-      if (!first) return;
-      if (dryRun && group.messageId) {
-        report.uploaded.push(where);
-        return;
-      }
-      const raw = await deps.sessions.with(first.account, (s) => s.fetchRaw(first.folderPath, first.uid));
-      if (!raw) {
-        // Deleted on the server since the listing; nothing to index.
-        finish(group);
-        return;
-      }
-      const rendered = await render(raw, group);
-      if (!group.messageId) {
-        // Identity of a mail without Message-ID comes from its content hash.
-        const id = rendered.mail.messageId;
-        const known = mode === "full" ? existing.get(id) : (await lookup(dataset, [id]))[0];
-        if (known) {
-          serverIds.add(id);
-          await updateLocations(known, id, group.sightings);
-          finish(group);
-          return;
-        }
-        serverIds.add(id);
-        if (dryRun) {
-          report.uploaded.push(where);
-          return;
+      const counts = isNew(group) && uploadSlots > 0;
+      try {
+        await processGroup(group);
+      } finally {
+        if (counts) processed++;
+        showProgress();
+        if (Date.now() - lastCursorSave >= (options.cursorSaveIntervalMs ?? CURSOR_SAVE_INTERVAL_MS)) {
+          lastCursorSave = Date.now();
+          saveCursor();
         }
       }
-      // Attachments first, the mail last: an existing mail document then means
-      // "complete", and a retried mail skips attachments already uploaded.
-      const skipped = await uploadAttachments(rendered, where);
-      const meta = skipped.length ? { ...rendered.metaFields, [SKIPPED_KEY]: skipped } : rendered.metaFields;
-      await uploadDocument(dataset, rendered.name, new TextEncoder().encode(rendered.content), meta, "text/markdown", uploadContext);
-      report.uploaded.push(rendered.name);
-      log.verbose(`[${datasetKey}] upload ${rendered.name}`);
-      finish(group);
     },
     {
       parallelism: options.parallelism,
@@ -397,6 +417,60 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
     },
   );
   report.stopped = pool.stopped;
+  log.status(undefined);
+
+  async function processGroup(group: Group): Promise<void> {
+    const where = describe(group);
+    let doc = group.messageId ? existing.get(group.messageId) : undefined;
+    if (doc && group.messageId) {
+      if (mode === "full" && skippedOf(doc).length) doc = await retrySkipped(doc, group, where);
+      await updateLocations(doc, group.messageId, group.sightings);
+      finish(group);
+      return;
+    }
+    if (uploadSlots <= 0) {
+      report.skippedByLimit++;
+      return;
+    }
+    uploadSlots--;
+    const first = group.sightings[0];
+    if (!first) return;
+    if (dryRun && group.messageId) {
+      report.uploaded.push(where);
+      return;
+    }
+    const raw = await deps.sessions.with(first.account, (s) => s.fetchRaw(first.folderPath, first.uid));
+    if (!raw) {
+      // Deleted on the server since the listing; nothing to index.
+      finish(group);
+      return;
+    }
+    const rendered = await render(raw, group);
+    if (!group.messageId) {
+      // Identity of a mail without Message-ID comes from its content hash.
+      const id = rendered.mail.messageId;
+      const known = mode === "full" ? existing.get(id) : (await lookup(dataset, [id]))[0];
+      if (known) {
+        serverIds.add(id);
+        await updateLocations(known, id, group.sightings);
+        finish(group);
+        return;
+      }
+      serverIds.add(id);
+      if (dryRun) {
+        report.uploaded.push(where);
+        return;
+      }
+    }
+    // Attachments first, the mail last: an existing mail document then means
+    // "complete", and a retried mail skips attachments already uploaded.
+    const skipped = await uploadAttachments(rendered, where);
+    const meta = skipped.length ? { ...rendered.metaFields, [SKIPPED_KEY]: skipped } : rendered.metaFields;
+    await uploadDocument(dataset, rendered.name, new TextEncoder().encode(rendered.content), meta, "text/markdown", uploadContext);
+    report.uploaded.push(rendered.name);
+    log.verbose(`[${datasetKey}] upload ${rendered.name}`);
+    finish(group);
+  }
 
   // 6. Delete (full sync only, and only on complete information).
   if (mode === "full" && !report.stopped && report.discoveryErrors === 0) {
@@ -430,8 +504,7 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
   }
 
   // 7. Cursor.
-  for (const p of progress.values()) next.set(p.account, p.path, { uidValidity: p.uidValidity, lastUid: p.tracker.safeUid });
-  if (!dryRun) next.save();
+  saveCursor();
   return report;
 }
 
@@ -503,9 +576,16 @@ function sameSet(a: string[], b: string[]): boolean {
 }
 
 /** Documents whose message_id is one of `ids` (batched exact-match lookups). */
-async function lookup(dataset: DatasetPort, ids: string[]): Promise<DocumentInfo[]> {
+async function lookup(
+  dataset: DatasetPort,
+  ids: string[],
+  onProgress?: (done: number, total: number) => void,
+  stop?: StopSignal,
+): Promise<DocumentInfo[]> {
   const found: DocumentInfo[] = [];
   for (let i = 0; i < ids.length; i += LOOKUP_BATCH) {
+    if (stop?.requested) break;
+    onProgress?.(i, ids.length);
     found.push(...(await dataset.listDocuments({ metadata: { message_id: ids.slice(i, i + LOOKUP_BATCH) } })));
   }
   return found;
