@@ -144,6 +144,8 @@ mail sync [--full] [--dataset D…] [--dry-run] [--create] [--limit N]
           [--parallelism N] [--allow-large-deletion] [--reauth] [--verbose] [-c config]
 mail status [--dataset D…] [--skipped]   # documents per dataset, parse progress, cursor state
 mail login --account A…          # OAuth2 sign-in (auth: xoauth2), then a test IMAP login
+mail show <doc> [--chunks]       # print a RAGFlow document: metadata, stored file, chunks
+                                 #   (<doc>: web-UI URL, <dataset>/<doc> id, doc id or Message-ID)
 mail render <file.eml>           # print the generated document; for debugging
 ```
 

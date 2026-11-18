@@ -10,7 +10,7 @@
  * Verified against RAGFlow v1.0.0 (see PLAN.md §7 and §11 for the quirks).
  */
 import { z } from "zod";
-import { RagflowHttp, type HttpOptions, type Query } from "./http.ts";
+import { RagflowError, RagflowHttp, type HttpOptions, type Query } from "./http.ts";
 import { neutraliseRemoteImages, remoteImageFormat } from "./remote-images.ts";
 
 /** A metadata value: string, number, or a list of those (RAGFlow rejects booleans and nesting). */
@@ -63,6 +63,17 @@ const chunkSchema = z.object({
 });
 
 const retrievalSchema = z.object({ chunks: z.array(chunkSchema), total: z.number() });
+
+const chunkPageSchema = z.object({
+  chunks: z.array(z.object({ id: z.string(), content: z.string() })),
+  total: z.number(),
+});
+
+/** One chunk of a parsed document. */
+export interface DocumentChunk {
+  id: string;
+  content: string;
+}
 
 export interface DatasetInfo {
   id: string;
@@ -271,6 +282,36 @@ export class Dataset {
     const result: DocumentInfo[] = [];
     for await (const d of this.documents(options)) result.push(d);
     return result;
+  }
+
+  /** One document by id, or undefined if this dataset has no such document. */
+  async getDocument(documentId: string): Promise<DocumentInfo | undefined> {
+    try {
+      const data = documentPageSchema.parse(
+        await this.http.request("GET", `/datasets/${this.id}/documents`, { id: documentId, page: 1, page_size: 1 }),
+      );
+      return data.docs[0] && toDocumentInfo(data.docs[0]);
+    } catch (err) {
+      // v1.0.0 answers an unknown id (or one from another dataset) with code 102, "you don't own the document".
+      if (err instanceof RagflowError && err.code === 102) return undefined;
+      throw err;
+    }
+  }
+
+  /** The document's file exactly as stored in RAGFlow (what was uploaded). */
+  async download(documentId: string): Promise<Uint8Array> {
+    return this.http.download(`/datasets/${this.id}/documents/${documentId}`);
+  }
+
+  /** The chunks parsing produced for a document, in RAGFlow's order (empty before parsing). */
+  async *chunks(documentId: string, pageSize = 100): AsyncGenerator<DocumentChunk> {
+    for (let page = 1; ; page++) {
+      const data = chunkPageSchema.parse(
+        await this.http.request("GET", `/datasets/${this.id}/documents/${documentId}/chunks`, { page, page_size: pageSize }),
+      );
+      for (const c of data.chunks) yield { id: c.id, content: c.content };
+      if (data.chunks.length < pageSize || page * pageSize >= data.total) return;
+    }
   }
 
   /**

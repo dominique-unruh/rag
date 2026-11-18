@@ -4,6 +4,7 @@
  *   mail sync     sync IMAP folders into RAGFlow datasets (incremental or --full)
  *   mail status   show what is in the datasets and the cursor state
  *   mail login    OAuth2 sign-in for Microsoft 365 accounts (auth: xoauth2)
+ *   mail show     print a document in RAGFlow (metadata, content, chunks)
  *   mail render   show the document generated for one .eml file (debugging)
  */
 import { readFileSync, statSync } from "node:fs";
@@ -12,7 +13,17 @@ import { Command, Option } from "commander";
 import { loadConfigFile, resolveConfigPath, type ConfigFile } from "../shared/config.ts";
 import { acquireLock } from "../shared/files.ts";
 import { consoleLogger, type Logger } from "../shared/log.ts";
-import { connectRagflow, type DatasetPort, openDataset, type Ragflow, visionParserConfig } from "../shared/ragflow/index.ts";
+import { formatCount } from "../shared/progress.ts";
+import {
+  connectRagflow,
+  type Dataset,
+  type DatasetPort,
+  type DocumentInfo,
+  openDataset,
+  parseDocumentRef,
+  type Ragflow,
+  visionParserConfig,
+} from "../shared/ragflow/index.ts";
 import { Secrets } from "../shared/secrets.ts";
 import { installInterruptHandler } from "../shared/stop.ts";
 import { type DatasetConfig, DEFAULT_MAIL_LINK_BASE, loadMailConfig, type MailConfig } from "./config.ts";
@@ -99,9 +110,7 @@ program
       parentKnown: opts.parentKnown ?? false,
       body: { minImageBytes: opts.minImageBytes },
     });
-    const content = opts.full
-      ? doc.content
-      : doc.content.replace(/\(data:([^;]+);base64,([A-Za-z0-9+/=]+)\)/g, (_m, type: string, data: string) => `(data:${type};base64,…${data.length} chars…)`);
+    const content = opts.full ? doc.content : abbreviateDataUris(doc.content);
     process.stdout.write(`name: ${doc.name}\n\n${content}\n--- meta_fields\n${JSON.stringify(doc.metaFields, null, 2)}\n`);
     const files = doc.attachments.flatMap((a) => a.files);
     if (files.length) {
@@ -112,6 +121,98 @@ program
       }
     }
   });
+
+program
+  .command("show")
+  .description("print a document in RAGFlow: its metadata and stored content (and with --chunks, what parsing made of it)")
+  .argument(
+    "<document>",
+    "URL copied from the web UI (…?id=<dataset>&doc_id=<document>), <dataset id>/<document id>, " +
+      "a document id, or a mail's Message-ID (the last two are looked up in the configured datasets)",
+  )
+  .addOption(configOption)
+  .addOption(datasetOption)
+  .option("--chunks", "also print the chunks parsing produced")
+  .option("--full", "print embedded images in full instead of abbreviating them")
+  .action(async (ref: string, opts: { config?: string; dataset?: string[]; chunks?: boolean; full?: boolean }) => {
+    const { configFile, mail, secrets } = setup(opts.config, false);
+    const ragflow = await connectRagflow(configFile, secrets);
+    await showDocument(ragflow, mail, ref, opts);
+  });
+
+/** Resolve a document reference (see the `show` command) and print the document. */
+async function showDocument(
+  ragflow: Ragflow,
+  mail: MailConfig,
+  input: string,
+  opts: { dataset?: string[]; chunks?: boolean; full?: boolean },
+): Promise<void> {
+  const all = await ragflow.listDatasets();
+  const datasetName = (id: string) => all.find((d) => d.id === id)?.name ?? "(unknown dataset)";
+  // Where to search when the reference does not name the dataset: the configured ones.
+  const candidates = () =>
+    datasetKeys(mail, opts.dataset).flatMap(([, ds]) => all.filter((d) => d.name === ds.name).map((d) => ragflow.dataset(d.id)));
+
+  const ref = parseDocumentRef(input);
+  const found: { dataset: Dataset; doc: DocumentInfo }[] = [];
+  if (ref.kind === "id" && ref.datasetId) {
+    const dataset = ragflow.dataset(ref.datasetId);
+    const doc = await dataset.getDocument(ref.documentId);
+    if (doc) found.push({ dataset, doc });
+  } else if (ref.kind === "id") {
+    for (const dataset of candidates()) {
+      const doc = await dataset.getDocument(ref.documentId);
+      if (doc) found.push({ dataset, doc });
+    }
+  } else {
+    // A Message-ID, with or without angle brackets: the mail and its attachments.
+    const messageId = ref.text.replace(/^<|>$/g, "");
+    if (!messageId.includes("@")) throw new Error(`not a document URL, id or Message-ID: ${input}`);
+    for (const dataset of candidates()) {
+      for (const doc of await dataset.listDocuments({ metadata: { message_id: [messageId] } })) found.push({ dataset, doc });
+      for (const doc of await dataset.listDocuments({ metadata: { parent_message_id: [messageId] } })) found.push({ dataset, doc });
+    }
+  }
+  if (found.length === 0) throw new Error(`no such document: ${input}`);
+
+  const out = (s: string) => process.stdout.write(s);
+  for (const [i, { dataset, doc }] of found.entries()) {
+    if (i > 0) out("\n");
+    out(`=== ${doc.name}\n`);
+    out(`dataset: ${datasetName(dataset.id)} (${dataset.id})\ndocument: ${doc.id}\n`);
+    out(`status: ${doc.status}${doc.chunkCount ? `, ${doc.chunkCount} chunks` : ""}${doc.progressMessage && doc.status === "FAILED" ? ` (${doc.progressMessage.trim()})` : ""}\n`);
+    out(`--- metadata\n${JSON.stringify(doc.metaFields, null, 2)}\n`);
+    const data = await dataset.download(doc.id);
+    const text = decodeText(data);
+    out(
+      text === undefined
+        ? `--- content: binary file, ${formatCount(data.length)} bytes (see --chunks for the parsed text)\n`
+        : `--- content\n${opts.full ? text : abbreviateDataUris(text)}${text.endsWith("\n") ? "" : "\n"}`,
+    );
+    if (opts.chunks) {
+      let n = 0;
+      for await (const chunk of dataset.chunks(doc.id)) {
+        out(`--- chunk ${++n}\n${opts.full ? chunk.content : abbreviateDataUris(chunk.content)}\n`);
+      }
+      if (n === 0) out(`--- no chunks (not parsed yet)\n`);
+    }
+  }
+}
+
+/** The bytes as text if they are valid UTF-8 without NUL bytes, else undefined (binary). */
+function decodeText(data: Uint8Array): string | undefined {
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(data);
+    return text.includes("\u0000") ? undefined : text;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Shorten embedded images (`data:` URIs) so a document stays readable on the terminal. */
+function abbreviateDataUris(text: string): string {
+  return text.replace(/data:([^;,\s)]+);base64,([A-Za-z0-9+/=]+)/g, (_m, type: string, data: string) => `data:${type};base64,…${data.length} chars…`);
+}
 
 /** A dataset that does not exist yet, for dry runs: empty, and refuses writes. */
 const EMPTY_DATASET: DatasetPort = {

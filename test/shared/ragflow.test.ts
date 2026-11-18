@@ -119,3 +119,40 @@ describe("Ragflow client", () => {
     expect(JSON.parse(String(requests[0]?.body))).toEqual({ meta_fields: { kind: "mail", to: ["a@x", "b@x"] } });
   });
 });
+
+describe("reading single documents", () => {
+  const json = (body: object) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+
+  it("gets a document by id, and undefined for an id the dataset does not have", async () => {
+    const { ragflow, requests } = client([
+      ok({ docs: [{ id: "doc", name: "a.md", meta_fields: { kind: "mail" } }], total: 1 }),
+      { code: 102, message: "you don't own the document nope" },
+    ]);
+    const ds = ragflow.dataset("ds");
+    expect(await ds.getDocument("doc")).toMatchObject({ id: "doc", name: "a.md", metaFields: { kind: "mail" } });
+    expect(requests[0]?.url.searchParams.get("id")).toBe("doc");
+    expect(await ds.getDocument("nope")).toBeUndefined();
+  });
+
+  it("downloads the stored file, and reports error envelopes", async () => {
+    const { ragflow, requests } = client([
+      new Response("# Hi\n", { status: 200, headers: { "content-type": "application/octet-stream" } }),
+      json({ code: 404, message: "Resource not found" }),
+    ]);
+    const ds = ragflow.dataset("ds");
+    expect(new TextDecoder().decode(await ds.download("doc"))).toBe("# Hi\n");
+    expect(requests[0]?.url.pathname).toBe("/api/v1/datasets/ds/documents/doc");
+    await expect(ds.download("gone")).rejects.toThrow("GET /datasets/ds/documents/gone: Resource not found");
+  });
+
+  it("pages through a document's chunks", async () => {
+    const { ragflow, requests } = client([
+      ok({ chunks: [{ id: "c1", content: "one" }, { id: "c2", content: "two" }], total: 3 }),
+      ok({ chunks: [{ id: "c3", content: "three" }], total: 3 }),
+    ]);
+    const got = [];
+    for await (const c of ragflow.dataset("ds").chunks("doc", 2)) got.push(c.content);
+    expect(got).toEqual(["one", "two", "three"]);
+    expect(requests.map((r) => r.url.searchParams.get("page"))).toEqual(["1", "2"]);
+  });
+});

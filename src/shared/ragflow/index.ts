@@ -9,6 +9,7 @@ import { Ragflow } from "./client.ts";
 
 export * from "./client.ts";
 export { RagflowError } from "./http.ts";
+export * from "./refs.ts";
 
 /** The `ragflow:` section of the joint config file. */
 export const ragflowConfigSchema = z.strictObject({

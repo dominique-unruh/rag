@@ -90,7 +90,35 @@ export class RagflowHttp {
       throw new RagflowError(`request failed: ${(err as Error).message}`, endpoint);
     }
 
-    const text = await response.text();
+    return this.unwrap(endpoint, response, await response.text());
+  }
+
+  /**
+   * Send a GET that answers with a file (document downloads) and return its
+   * bytes. Errors still come as JSON envelopes, and are thrown like in {@link request}.
+   */
+  async download(path: string): Promise<Uint8Array> {
+    const endpoint = `GET ${path}`;
+    let response: Response;
+    try {
+      response = await this.fetchFn(new URL(this.apiRoot + path), {
+        headers: { Authorization: `Bearer ${this.apiKey}` },
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (err) {
+      throw new RagflowError(`request failed: ${(err as Error).message}`, endpoint);
+    }
+    // A successful download is application/octet-stream, even for .json files.
+    if ((response.headers.get("content-type") ?? "").startsWith("application/json")) {
+      this.unwrap(endpoint, response, await response.text());
+      throw new RagflowError("expected a file, got a JSON answer", endpoint, response.status);
+    }
+    if (!response.ok) throw new RagflowError(`HTTP ${response.status}`, endpoint, response.status);
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  /** The envelope's `data`, or a {@link RagflowError}. */
+  private unwrap(endpoint: string, response: Response, text: string): unknown {
     let envelope: unknown;
     try {
       envelope = JSON.parse(text);
