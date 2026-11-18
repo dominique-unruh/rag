@@ -27,3 +27,4 @@ export async function connectRagflow(config: ConfigFile, secrets: Secrets): Prom
   const apiKey = await secrets.get(section.api_key, `RAGFlow API key for ${section.base_url}`);
   return new Ragflow({ baseUrl: section.base_url, apiKey, timeoutMs: section.timeout * 1000 });
 }
+export * from "./maintenance.ts";

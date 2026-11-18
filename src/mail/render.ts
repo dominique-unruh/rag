@@ -108,6 +108,22 @@ export function renderParsedMail(mail: ParsedMail, raw: Uint8Array, context: Ren
   };
 }
 
+/**
+ * The location-dependent metadata (`account`, `folder`, `flags`). These are the
+ * fields that change without the mail changing; the sync recomputes them for
+ * existing documents. Empty lists are left out.
+ */
+export function locationMeta(locations: MailLocation[], flags: string[]): MetaFields {
+  const meta: MetaFields = {};
+  const lists: Record<string, string[]> = {
+    account: unique(locations.map((l) => l.account)),
+    folder: unique(locations.map((l) => `${l.account}/${l.folder}`)),
+    flags: normaliseFlags(flags),
+  };
+  for (const [key, values] of Object.entries(lists)) if (values.length) meta[key] = values;
+  return meta;
+}
+
 /** The metadata fields of PLAN.md §6.4. Empty lists and missing values are left out. */
 function metaFields(mail: ParsedMail, context: RenderContext, link: string | undefined, attachmentNames: string[]): MetaFields {
   const meta: MetaFields = {
@@ -121,13 +137,11 @@ function metaFields(mail: ParsedMail, context: RenderContext, link: string | und
     references: mail.references,
     to: mail.to.map((p) => p.address),
     cc: mail.cc.map((p) => p.address),
-    account: unique(context.locations.map((l) => l.account)),
-    folder: unique(context.locations.map((l) => `${l.account}/${l.folder}`)),
-    flags: normaliseFlags(context.flags),
     // RAGFlow splits list values at , ; | — replace them so a filename stays one value.
     attachments: attachmentNames.map((n) => n.replace(/\s*[,;|、，；]+\s*/g, " ")),
   };
   for (const [key, values] of Object.entries(lists)) if (values.length) meta[key] = values;
+  Object.assign(meta, locationMeta(context.locations, context.flags));
   if (mail.from) meta["from"] = mail.from.address;
   if (mail.date) {
     meta["date"] = formatLocal(mail.date, mail.dateOffsetMinutes).slice(0, 10);

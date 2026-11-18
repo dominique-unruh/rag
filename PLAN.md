@@ -48,8 +48,11 @@ Expected shared modules, to be refined while building `mail`:
   listing.
 - `config`: loading and validating the joint config file.
 - `secrets`: resolving credentials.
-- `sync`: the generic "make the dataset match this set of items" engine (§6.5). It is
-  meant to work for any source, not only mail.
+- `sync`: a generic "make the dataset match this set of items" engine (§6.5).
+  **Deferred:** the sync logic lives in `src/mail/sync.ts` for now and is extracted
+  once a second command exists, so its API is designed against two real users. Already
+  shared: worker pool with graceful stop (`pool.ts`), state files and lock
+  (`files.ts`), dataset open/create and repair (`ragflow/maintenance.ts`), logging.
 
 ## 3. Libraries (proposed)
 
@@ -125,13 +128,23 @@ mail:                          # only read by the mail command
 ### 6.1 Subcommands
 
 ```
-mail sync [--full] [--dataset D] [--account A] [--folder F] [--since DATE]
-          [--limit N] [--dry-run] [--create]
-mail status [--dataset D]        # documents per dataset, parse progress, failures
-mail render <file.eml>           # print the generated document(s); for debugging
+mail sync [--full] [--dataset D…] [--dry-run] [--create] [--limit N]
+          [--parallelism N] [--allow-large-deletion] [--reauth] [--verbose] [-c config]
+mail status [--dataset D…]       # documents per dataset, parse progress, cursor state
+mail render <file.eml>           # print the generated document; for debugging
 ```
 
-`--dry-run` shows what would be added, updated and deleted, without changing anything.
+- `--dry-run` shows what would be added, updated and deleted, without changing
+  anything. It also works for a dataset that does not exist yet (with `--create`): the
+  plan is shown as if the dataset were empty.
+- `--account`, `--folder` and `--since` from the first plan are **not implemented**. The
+  config's folder rules and `--limit` cover the need so far; they can be added if a
+  real run shows they are needed.
+- **Deletion safety**: a full sync refuses to delete more than max(50, 10 % of the
+  dataset) documents unless `--allow-large-deletion` is given. A mistake in the folder
+  rules therefore cannot empty a dataset.
+- **Lock**: one run per dataset at a time (lock file next to the cursor; a stale lock
+  from a dead process is taken over).
 
 ### 6.2 One mail → one document (our own parser)
 
@@ -410,7 +423,7 @@ For the user's assistants, tried first on the sandbox:
 2. **Render**: fixtures → Markdown + metadata (`mail render`). Upload a few to the sandbox
    and verify inline images with vision enhancement, filters, and how citations look.
 3. **IMAP**: Dovecot test server, connection, folder rules, listing, fetching.
-4. **Sync**: `shared/sync` + `mail sync` (incremental/full, streamed, abortable),
+4. **Sync**: `mail sync` (incremental/full, streamed, abortable),
    `--dry-run`, `status`.
 5. **Attachments and archives** (§6.3).
 6. **OAuth2** for UT. Unit-tested with a mocked token endpoint; the real login is done by

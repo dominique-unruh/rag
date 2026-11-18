@@ -257,6 +257,15 @@ export class Dataset {
     }
   }
 
+  /** Number of documents matching the filters, without listing them. */
+  async countDocuments(options: Omit<ListDocumentsOptions, "pageSize"> = {}): Promise<number> {
+    const query: Query = { page: 1, page_size: 1 };
+    if (options.metadata) query["metadata"] = JSON.stringify(options.metadata);
+    if (options.withoutMetadata) query["return_empty_metadata"] = "true";
+    if (options.status?.length) query["run"] = [...options.status];
+    return documentPageSchema.parse(await this.http.request("GET", `/datasets/${this.id}/documents`, query)).total;
+  }
+
   /** All documents matching the options, collected into an array. */
   async listDocuments(options: ListDocumentsOptions = {}): Promise<DocumentInfo[]> {
     const result: DocumentInfo[] = [];

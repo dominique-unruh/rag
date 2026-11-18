@@ -1,27 +1,65 @@
 /**
  * `mail` command entry point.
  *
- * Subcommands so far:
- *   mail render <file.eml>   show the document that would be uploaded for a mail
+ *   mail sync     sync IMAP folders into RAGFlow datasets (incremental or --full)
+ *   mail status   show what is in the datasets and the cursor state
+ *   mail render   show the document generated for one .eml file (debugging)
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import path from "node:path";
 import { Command, Option } from "commander";
+import { loadConfigFile, resolveConfigPath, type ConfigFile } from "../shared/config.ts";
+import { acquireLock } from "../shared/files.ts";
+import { consoleLogger, type Logger } from "../shared/log.ts";
+import { connectRagflow, type DatasetPort, openDataset, type Ragflow, visionParserConfig } from "../shared/ragflow/index.ts";
+import { Secrets } from "../shared/secrets.ts";
+import { installInterruptHandler } from "../shared/stop.ts";
+import { type DatasetConfig, DEFAULT_MAIL_LINK_BASE, loadMailConfig, type MailConfig } from "./config.ts";
+import { Cursor } from "./cursor.ts";
 import { QUOTE_MODES, type QuoteMode, renderMail } from "./render.ts";
-
-/** Default mail-link landing page (hosted mail-link webapp). */
-export const DEFAULT_MAIL_LINK_BASE = "https://qis.rwth-aachen.de/people/unruh/tools/mail-link/";
+import { SessionPool, sessionFactory } from "./sessions.ts";
+import { type SyncReport, syncDataset } from "./sync.ts";
 
 const program = new Command("mail").description("Sync IMAP mailboxes into RAGFlow datasets");
+
+const configOption = new Option("-c, --config <file>", "config file (default: $RAG_CONFIG or ./config.yaml)");
+const datasetOption = new Option("-d, --dataset <key...>", "only these datasets (keys under mail.datasets; default: all)");
+
+program
+  .command("sync")
+  .description("bring the RAGFlow datasets up to date with the IMAP folders")
+  .addOption(configOption)
+  .addOption(datasetOption)
+  .option("--full", "list everything on the server: also apply flag changes, moves and deletions")
+  .option("-n, --dry-run", "show what would change, change nothing")
+  .option("--create", "create datasets that do not exist yet")
+  .option("--limit <n>", "upload at most n new mails per dataset", positiveInt)
+  .option("--parallelism <n>", "mails processed at once (default: mail.parallelism)", positiveInt)
+  .option("--allow-large-deletion", "let a full sync delete more documents than the safety limit")
+  .option("--reauth", "ask whether to keep each stored password")
+  .option("-v, --verbose", "log every mail and folder")
+  .action(async (opts: SyncCliOptions) => {
+    process.exitCode = await runSync(opts);
+  });
+
+program
+  .command("status")
+  .description("show document counts per dataset and the cursor state")
+  .addOption(configOption)
+  .addOption(datasetOption)
+  .action(async (opts: { config?: string; dataset?: string[] }) => {
+    const { configFile, mail, secrets } = setup(opts.config, false);
+    const ragflow = await connectRagflow(configFile, secrets);
+    for (const [key, ds] of datasetKeys(mail, opts.dataset)) await printStatus(ragflow, configFile, mail, key, ds);
+  });
 
 program
   .command("render")
   .description("print the RAGFlow document (text and metadata) generated for a .eml file")
   .argument("<file>", "raw mail (.eml)")
   .option("--full", "print embedded images in full instead of abbreviating them")
-  .addOption(
-    new Option("--quotes <mode>", "quoted history at the end of replies").choices(QUOTE_MODES).default("trim-if-parent-known"),
-  )
-  .option("--parent-known", "pretend the mail replied to is already indexed (for --quotes trim-if-parent-known)")
+  .addOption(new Option("--quotes <mode>", "quoted history at the end of replies").choices(QUOTE_MODES).default("trim-if-parent-known"))
+  .option("--parent-known", "pretend the mail replied to is indexed (for --quotes trim-if-parent-known)")
   .option("--min-image-bytes <n>", "drop inline images smaller than this", (v) => Number.parseInt(v, 10), 4096)
   .option("--mail-link-base <url>", "mail-link landing page", DEFAULT_MAIL_LINK_BASE)
   .action(async (file: string, opts: { full?: boolean; quotes: QuoteMode; parentKnown?: boolean; minImageBytes: number; mailLinkBase: string }) => {
@@ -42,5 +80,169 @@ program
       for (const a of doc.attachments) process.stdout.write(`${a.filename ?? "(unnamed)"}  ${a.mimeType}  ${a.data.length} bytes\n`);
     }
   });
+
+/** A dataset that does not exist yet, for dry runs: empty, and refuses writes. */
+const EMPTY_DATASET: DatasetPort = {
+  id: "(not created yet)",
+  async *documents() {},
+  listDocuments: async () => [],
+  upload: async () => {
+    throw new Error("dry run: no uploads");
+  },
+  setMetadata: async () => {
+    throw new Error("dry run: no metadata updates");
+  },
+  startParsing: async () => undefined,
+  deleteDocuments: async () => undefined,
+};
+
+interface SyncCliOptions {
+  config?: string;
+  dataset?: string[];
+  full?: boolean;
+  dryRun?: boolean;
+  create?: boolean;
+  limit?: number;
+  parallelism?: number;
+  allowLargeDeletion?: boolean;
+  reauth?: boolean;
+  verbose?: boolean;
+}
+
+/** Sync the selected datasets one after another. Returns the process exit code. */
+async function runSync(opts: SyncCliOptions): Promise<number> {
+  const log = consoleLogger({ verbose: opts.verbose ?? false });
+  const { configFile, mail, secrets } = setup(opts.config, opts.reauth ?? false);
+  const ragflow = await connectRagflow(configFile, secrets);
+  const { signal, dispose } = installInterruptHandler();
+  let exitCode = 0;
+  try {
+    for (const [key, ds] of datasetKeys(mail, opts.dataset)) {
+      if (signal.requested) break;
+      const cursorFile = cursorPath(configFile, mail, key);
+      const release = acquireLock(`${cursorFile}.lock`);
+      const sessions = new SessionPool(sessionFactory(mail.accounts, secrets), opts.parallelism ?? mail.parallelism);
+      try {
+        let target: DatasetPort;
+        const existing = await ragflow.findDataset(ds.name);
+        if (existing) {
+          target = ragflow.dataset(existing.id);
+        } else if (opts.dryRun && opts.create) {
+          // Show the full plan for a first run: the dataset would start empty.
+          log.info(`[${key}] dataset "${ds.name}" does not exist; it would be created`);
+          target = EMPTY_DATASET;
+        } else {
+          const opened = await openDataset(ragflow, {
+            name: ds.name,
+            create: opts.create ?? false,
+            ...(ds.vision ? { parserConfig: visionParserConfig() } : {}),
+          });
+          if (opened.created) log.info(`[${key}] created dataset "${ds.name}"`);
+          target = opened.dataset;
+        }
+        const report = await syncDataset(
+          {
+            datasetKey: key,
+            config: mail,
+            mode: opts.full ? "full" : "incremental",
+            dryRun: opts.dryRun ?? false,
+            cursorFile,
+            parallelism: opts.parallelism ?? mail.parallelism,
+            ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+            ...(opts.allowLargeDeletion ? { allowLargeDeletion: true } : {}),
+          },
+          { dataset: target, sessions, stop: signal, log },
+        );
+        printReport(log, key, report);
+        if (report.failed.length || report.discoveryErrors) exitCode = 1;
+      } catch (err) {
+        log.error(`[${key}] ${(err as Error).message}`);
+        exitCode = 1;
+      } finally {
+        await sessions.closeAll();
+        release();
+      }
+    }
+  } finally {
+    dispose();
+  }
+  return exitCode;
+}
+
+function printReport(log: Logger, key: string, r: SyncReport): void {
+  const would = r.dryRun ? "would be " : "";
+  log.info(
+    `[${key}] ${r.mode} sync${r.dryRun ? " (dry run)" : ""}${r.stopped ? " — stopped early" : ""}: ` +
+      `${r.listed} ${r.listed === 1 ? "mail" : "mails"} listed; ${r.uploaded.length} ${would}uploaded, ${r.updated.length} ${would}updated, ` +
+      `${r.deleted.length} ${would}deleted, ${r.failed.length} failed` +
+      (r.skippedByLimit ? `, ${r.skippedByLimit} left for later (--limit)` : "") +
+      (r.deletionsWithheld ? `, ${r.deletionsWithheld} deletions withheld (safety limit)` : ""),
+  );
+  if (r.repair.deleted.length || r.repair.parsingStarted.length) {
+    log.info(`[${key}] repair: ${r.repair.deleted.length} half-finished uploads ${would}deleted, parsing ${would}started for ${r.repair.parsingStarted.length}`);
+  }
+  if (r.dryRun) {
+    for (const [label, items] of [["upload", r.uploaded], ["update", r.updated], ["delete", r.deleted]] as const) {
+      for (const item of items.slice(0, 20)) log.info(`  ${label}: ${item}`);
+      if (items.length > 20) log.info(`  … and ${items.length - 20} more to ${label}`);
+    }
+  }
+}
+
+async function printStatus(ragflow: Ragflow, configFile: ConfigFile, mail: MailConfig, key: string, ds: DatasetConfig): Promise<void> {
+  const info = await ragflow.findDataset(ds.name);
+  if (!info) {
+    process.stdout.write(`${key}: dataset "${ds.name}" does not exist yet\n`);
+    return;
+  }
+  const dataset = ragflow.dataset(info.id);
+  const count = (status: Parameters<typeof dataset.countDocuments>[0]) => dataset.countDocuments(status);
+  const [total, done, busy, failed, unstarted, noMeta] = await Promise.all([
+    count({}),
+    count({ status: ["COMPLETED"] }),
+    count({ status: ["CREATED", "SCHEDULED", "RUNNING"] }),
+    count({ status: ["FAILED"] }),
+    count({ status: ["UNSTART"] }),
+    count({ withoutMetadata: true }),
+  ]);
+  const cursorFile = cursorPath(configFile, mail, key);
+  let cursorInfo: string;
+  try {
+    const cursor = Cursor.load(cursorFile, key);
+    cursorInfo = cursor ? `cursor updated ${statSync(cursorFile).mtime.toISOString()}` : "no cursor (next sync runs as full sync)";
+  } catch (err) {
+    cursorInfo = `cursor unreadable: ${(err as Error).message}`;
+  }
+  process.stdout.write(
+    `${key}: "${ds.name}" — ${total} documents: ${done} parsed, ${busy} in progress, ${failed} failed, ${unstarted} not started` +
+      `${noMeta ? `, ${noMeta} without metadata (repaired on next sync)` : ""}; ${cursorInfo}\n`,
+  );
+}
+
+function setup(configPath: string | undefined, reauth: boolean): { configFile: ConfigFile; mail: MailConfig; secrets: Secrets } {
+  const configFile = loadConfigFile(configPath);
+  const mail = loadMailConfig(configFile);
+  const secrets = new Secrets({ baseDir: path.dirname(configFile.path), reauth });
+  return { configFile, mail, secrets };
+}
+
+/** The selected datasets as [key, config] pairs (all if none selected); unknown keys are an error. */
+function datasetKeys(mail: MailConfig, selected: string[] | undefined): [string, DatasetConfig][] {
+  return (selected ?? Object.keys(mail.datasets)).map((k) => {
+    const ds = mail.datasets[k];
+    if (!ds) throw new Error(`unknown dataset "${k}" (configured: ${Object.keys(mail.datasets).join(", ")})`);
+    return [k, ds];
+  });
+}
+
+function cursorPath(configFile: ConfigFile, mail: MailConfig, key: string): string {
+  return path.join(resolveConfigPath(configFile, mail.cache_dir), `${key}.json`);
+}
+
+function positiveInt(value: string): number {
+  const n = Number.parseInt(value, 10);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`expected a positive integer, got "${value}"`);
+  return n;
+}
 
 await program.parseAsync();
