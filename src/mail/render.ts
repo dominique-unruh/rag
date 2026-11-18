@@ -215,7 +215,7 @@ function mailLink(mail: ParsedMail, raw: Uint8Array, base: string): string | und
 
 /**
  * `YYYY-MM-DD <subject> — <sender>.md`, safe for RAGFlow (no slashes or
- * control characters, at most 255 characters). The name is weighted in
+ * control characters, at most 255 UTF-8 bytes). The name is weighted in
  * RAGFlow's full-text search, so it carries the most telling words.
  */
 export function documentName(mail: ParsedMail): string {
@@ -223,9 +223,30 @@ export function documentName(mail: ParsedMail): string {
   const sender = mail.from ? mail.from.name || mail.from.address : "unknown sender";
   const clean = (s: string) => s.replace(/[\p{Cc}/\\]+/gu, " ").replace(/\s+/g, " ").trim();
   const subject = clean(mail.subject) || "(no subject)";
-  const tail = ` — ${clean(sender).slice(0, 60)}.md`;
+  const tail = ` — ${truncateUtf8(clean(sender), 60)}.md`;
   const head = `${date} ${subject}`;
-  return `${head.slice(0, 255 - tail.length - 1)}${tail}`;
+  return `${truncateUtf8(head, MAX_NAME_BYTES - utf8Length(tail))}${tail}`;
+}
+
+/** RAGFlow's limit on document names: it says "characters" but counts UTF-8 bytes. */
+const MAX_NAME_BYTES = 255;
+
+function utf8Length(s: string): number {
+  return Buffer.byteLength(s, "utf8");
+}
+
+/** The longest prefix of `s` that fits in `maxBytes` UTF-8 bytes, without splitting a character. */
+export function truncateUtf8(s: string, maxBytes: number): string {
+  if (utf8Length(s) <= maxBytes) return s;
+  let out = "";
+  let bytes = 0;
+  for (const ch of s) {
+    const n = utf8Length(ch);
+    if (bytes + n > maxBytes) break;
+    out += ch;
+    bytes += n;
+  }
+  return out;
 }
 
 function formatPerson(p: Person): string {

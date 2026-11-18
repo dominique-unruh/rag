@@ -57,7 +57,7 @@ export class SessionPool {
   private readonly idle = new Map<string, ImapSession[]>();
   private readonly all: ImapSession[] = [];
   private readonly count = new Map<string, number>();
-  private readonly waiting = new Map<string, ((s: ImapSession) => void)[]>();
+  private readonly waiting = new Map<string, { resolve: (s: ImapSession) => void; reject: (err: unknown) => void }[]>();
 
   constructor(
     private readonly open: SessionFactory,
@@ -81,8 +81,11 @@ export class SessionPool {
   }
 
   private async acquire(accountId: string): Promise<ImapSession> {
-    const free = this.idle.get(accountId)?.pop();
-    if (free) return free;
+    // Idle connections may have died meanwhile (servers drop them after a few minutes).
+    for (let free = this.idle.get(accountId)?.pop(); free; free = this.idle.get(accountId)?.pop()) {
+      if (free.usable) return free;
+      this.discard(accountId, free);
+    }
     const n = this.count.get(accountId) ?? 0;
     if (n < this.maxPerAccount) {
       this.count.set(accountId, n + 1);
@@ -95,20 +98,32 @@ export class SessionPool {
         throw err;
       }
     }
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const queue = this.waiting.get(accountId) ?? [];
-      queue.push(resolve);
+      queue.push({ resolve, reject });
       this.waiting.set(accountId, queue);
     });
   }
 
   private release(accountId: string, session: ImapSession): void {
     const next = this.waiting.get(accountId)?.shift();
-    if (next) next(session);
+    if (!session.usable) {
+      // A broken connection is replaced by a fresh one for whoever waits next.
+      this.discard(accountId, session);
+      if (next) this.acquire(accountId).then(next.resolve, next.reject);
+    } else if (next) next.resolve(session);
     else {
       const list = this.idle.get(accountId) ?? [];
       list.push(session);
       this.idle.set(accountId, list);
     }
+  }
+
+  /** Forget a dead session, freeing its slot for a new connection. */
+  private discard(accountId: string, session: ImapSession): void {
+    this.count.set(accountId, (this.count.get(accountId) ?? 1) - 1);
+    const i = this.all.indexOf(session);
+    if (i >= 0) this.all.splice(i, 1);
+    void session.close();
   }
 }

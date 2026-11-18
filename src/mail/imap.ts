@@ -47,11 +47,29 @@ export interface MessageSummary {
 
 /** An open, logged-in IMAP connection to one account. */
 export class ImapSession {
+  /** Set once the connection broke (e.g. the server's idle timeout); the session is then useless. */
+  private broken = false;
+
   private constructor(
     private readonly client: ImapFlow,
     /** Account label for error messages. */
     readonly label: string,
-  ) {}
+  ) {
+    // imapflow reports a dropped connection (idle timeout, reset) as an 'error'
+    // event; without a listener Node would crash the whole process. The command
+    // in flight, if any, fails on its own; we only remember that the session is dead.
+    client.on("error", () => {
+      this.broken = true;
+    });
+    client.on("close", () => {
+      this.broken = true;
+    });
+  }
+
+  /** False once the connection is gone; such a session must be discarded, not reused. */
+  get usable(): boolean {
+    return !this.broken && this.client.usable;
+  }
 
   /** Connect and log in. Throws with the server's reason if login fails. */
   static async connect(account: AccountConfig, credential: ImapCredential): Promise<ImapSession> {
@@ -78,10 +96,15 @@ export class ImapSession {
       disableAutoIdle: true,
     });
     const label = `${account.username}@${account.host}`;
+    // Errors while connecting also come as events; connect() rejects with them anyway.
+    const ignore = () => undefined;
+    client.on("error", ignore);
     try {
       await client.connect();
     } catch (err) {
       throw new Error(`IMAP login to ${label} failed: ${describeError(err)}`, { cause: err });
+    } finally {
+      client.off("error", ignore);
     }
     return new ImapSession(client, label);
   }

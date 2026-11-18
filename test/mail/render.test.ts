@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { EXCERPT_HEADING, QUOTE_OMITTED, REST_OMITTED, splitTextQuote, withParentExcerpt } from "../../src/mail/quotes.ts";
 import { messageIds } from "../../src/mail/parse.ts";
-import { type MailDocument, type RenderContext, renderMail } from "../../src/mail/render.ts";
+import { type MailDocument, type RenderContext, renderMail, truncateUtf8 } from "../../src/mail/render.ts";
 
 const BASE = "https://mail-link.example.org/";
 
@@ -48,6 +48,26 @@ describe("plain-text reply", () => {
 
   it("names the document by date, subject and sender", async () => {
     expect((await render("plain-reply.eml")).name).toBe("2026-11-02 Re: Prüfungstermin Kryptographie — Anna Beispiel.md");
+  });
+
+  it("keeps long non-ASCII names within RAGFlow's 255-byte limit", async () => {
+    // RAGFlow rejected such names ("File name must be at most 255 characters"): it counts bytes.
+    const subject = "Ü".repeat(200);
+    const raw =
+      `From: =?UTF-8?Q?J=C3=BCrgen?= <j@example.org>\r\nTo: b@example.org\r\nSubject: =?UTF-8?B?${Buffer.from(subject).toString("base64")}?=\r\n` +
+      `Date: Mon, 2 Nov 2026 10:00:00 +0100\r\nMessage-ID: <long@example.org>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHi\r\n`;
+    const doc = await renderMail(new TextEncoder().encode(raw), { locations: [], flags: [], mailLinkBase: BASE });
+    expect(Buffer.byteLength(doc.name)).toBeLessThanOrEqual(255);
+    expect(doc.name).toMatch(/^2026-11-02 Ü+ — Jürgen\.md$/);
+  });
+});
+
+describe("truncateUtf8", () => {
+  it("cuts at character boundaries", () => {
+    expect(truncateUtf8("aÜb", 2)).toBe("a");
+    expect(truncateUtf8("aÜb", 3)).toBe("aÜ");
+    expect(truncateUtf8("😀😀", 5)).toBe("😀");
+    expect(truncateUtf8("abc", 10)).toBe("abc");
   });
 });
 

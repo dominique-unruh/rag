@@ -123,6 +123,16 @@ describe("ImapSession", () => {
     }
   });
 
+  it("survives a dropped connection and reports it as unusable", async () => {
+    const s = await session();
+    expect(s.usable).toBe(true);
+    // Simulates the server's idle timeout: imapflow emits 'error'/'close', which must not crash the process.
+    (s as unknown as { client: { socket: { destroy(err?: Error): void } } }).client.socket.destroy(new Error("dropped"));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(s.usable).toBe(false);
+    await s.close();
+  });
+
   it("reports a failed login without revealing the password", async () => {
     const err = (await ImapSession.connect(account, { password: "wrong-pw-xyz" }).catch((e: unknown) => e)) as Error;
     expect(err).toBeInstanceOf(Error);
