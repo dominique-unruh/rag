@@ -236,6 +236,17 @@ describe("robustness", () => {
     expect(dataset.byMessageId("late@x")).toHaveLength(1);
   });
 
+  it("does not trust RAGFlow's 'without metadata' filter (it misreports big datasets)", async () => {
+    await seed(server, "alice", "INBOX", [1, 2, 3].map((i) => ({ raw: mail(`k${i}@x`, `K${i}`, `k${i}`) })));
+    await sync("incremental");
+    const orphan = dataset.add({ name: "orphan.md", content: "", meta: {}, status: "UNSTART" });
+    dataset.metadataFilterCap = 1; // the filter now also returns 2 documents that do have metadata
+    const r = await sync("incremental");
+    expect(r.repair.deleted.map((d) => d.id)).toEqual([orphan.id]);
+    expect(r.repair.withheld).toBe(0);
+    for (const i of [1, 2, 3]) expect(dataset.byMessageId(`k${i}@x`)).toHaveLength(1);
+  });
+
   it("a failing repair does not stop the sync", async () => {
     dataset.add({ name: "orphan.md", content: "", meta: {}, status: "UNSTART" });
     let calls = 0;

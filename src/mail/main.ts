@@ -336,7 +336,7 @@ async function printStatus(ragflow: Ragflow, configFile: ConfigFile, mail: MailC
   }
   const dataset = ragflow.dataset(info.id);
   const count = (status: Parameters<typeof dataset.countDocuments>[0]) => dataset.countDocuments(status);
-  const [total, done, busy, failed, unstarted, noMeta] = await Promise.all([
+  const [total, done, busy, failed, unstarted, reportedNoMeta] = await Promise.all([
     count({}),
     count({ status: ["COMPLETED"] }),
     count({ status: ["CREATED", "SCHEDULED", "RUNNING"] }),
@@ -344,6 +344,15 @@ async function printStatus(ragflow: Ragflow, configFile: ConfigFile, mail: MailC
     count({ status: ["UNSTART"] }),
     count({ withoutMetadata: true }),
   ]);
+  // RAGFlow's count is wrong on big datasets (see findDocumentsWithoutMetadata); check it.
+  const candidates = reportedNoMeta ? await dataset.listDocuments({ withoutMetadata: true }) : [];
+  const misreported = candidates.filter((d) => Object.keys(d.metaFields).length > 0);
+  const noMeta = candidates.length - misreported.length;
+  const metaNote =
+    reportedNoMeta === 0
+      ? ""
+      : `, ${noMeta} without metadata${noMeta ? " (repaired on next sync)" : ""}` +
+        (noMeta !== reportedNoMeta ? ` [RAGFlow's filter claims ${reportedNoMeta}; ${reportedNoMeta - noMeta} of them do have metadata]` : "");
   const cursorFile = cursorPath(configFile, mail, key);
   let cursorInfo: string;
   try {
@@ -354,8 +363,9 @@ async function printStatus(ragflow: Ragflow, configFile: ConfigFile, mail: MailC
   }
   process.stdout.write(
     `${key}: "${ds.name}" — ${total} documents: ${done} parsed, ${busy} in progress, ${failed} failed, ${unstarted} not started` +
-      `${noMeta ? `, ${noMeta} without metadata (repaired on next sync)` : ""}; ${cursorInfo}\n`,
+      `${metaNote}; ${cursorInfo}\n`,
   );
+  if (misreported.length) await checkMetadataLookup(dataset, misreported);
   if (listSkipped) {
     const affected = (await dataset.listDocuments()).filter((d) => d.metaFields["kind"] === "mail" && skippedOf(d).length);
     process.stdout.write(
@@ -365,6 +375,27 @@ async function printStatus(ragflow: Ragflow, configFile: ConfigFile, mail: MailC
         : "  no skipped attachments\n",
     );
   }
+}
+
+/**
+ * The sync finds already-indexed mails with a metadata filter (`message_id`).
+ * When RAGFlow's metadata bookkeeping is off (see findDocumentsWithoutMetadata),
+ * check on a sample whether that lookup still finds those documents; if not,
+ * the sync would upload them again.
+ */
+async function checkMetadataLookup(dataset: Dataset, docs: DocumentInfo[]): Promise<void> {
+  const sample = docs.filter((d) => typeof d.metaFields["message_id"] === "string").slice(0, 5);
+  let found = 0;
+  for (const d of sample) {
+    const hits = await dataset.listDocuments({ metadata: { message_id: [d.metaFields["message_id"] as string] } });
+    if (hits.some((h) => h.id === d.id)) found++;
+  }
+  process.stdout.write(
+    sample.length === 0
+      ? "  (no mail among them to test the Message-ID lookup with)\n"
+      : `  Message-ID lookup finds ${found} of ${sample.length} sampled such documents` +
+          (found === sample.length ? " (good: the sync recognises them)\n" : " (BAD: the sync would upload them again; stop syncing)\n"),
+  );
 }
 
 function setup(configPath: string | undefined, reauth: boolean): { configFile: ConfigFile; mail: MailConfig; secrets: Secrets } {

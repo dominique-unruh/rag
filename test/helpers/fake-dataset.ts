@@ -25,6 +25,8 @@ export class FakeDataset implements DatasetPort {
   beforeSetMetadata: (documentId: string) => void = () => undefined;
   beforeStartParsing: (documentIds: string[]) => void = () => undefined;
   beforeDelete: (documentIds: string[]) => void = () => undefined;
+  /** Simulates RAGFlow's `return_empty_metadata` bug (Elasticsearch's 10,000 cap). */
+  metadataFilterCap = Number.POSITIVE_INFINITY;
   readonly calls = { upload: 0, setMetadata: 0, startParsing: 0, delete: 0 };
 
   /** Add a document directly (e.g. a leftover of an aborted run). */
@@ -51,8 +53,10 @@ export class FakeDataset implements DatasetPort {
   }
 
   async *documents(options: ListDocumentsOptions = {}): AsyncGenerator<DocumentInfo> {
+    let withMeta = 0;
     for (const d of [...this.docs.values()]) {
-      if (options.withoutMetadata && Object.keys(d.meta).length) continue;
+      // RAGFlow's bug: only the first `metadataFilterCap` documents with metadata are known to this filter.
+      if (options.withoutMetadata && Object.keys(d.meta).length && withMeta++ < this.metadataFilterCap) continue;
       if (options.status?.length && !options.status.includes(d.status as never)) continue;
       if (options.metadata && !matches(d.meta, options.metadata)) continue;
       yield info(d);
