@@ -26,13 +26,14 @@
  */
 import type { Logger } from "../shared/log.ts";
 import { runPool } from "../shared/pool.ts";
-import type { DocumentInfo, MetaFields } from "../shared/ragflow/index.ts";
+import { type DocumentInfo, type MetaFields, RagflowError } from "../shared/ragflow/index.ts";
 import { type DatasetPort, type RepairReport, repairDataset } from "../shared/ragflow/maintenance.ts";
 import type { StopSignal } from "../shared/stop.ts";
 import type { DatasetConfig, MailConfig } from "./config.ts";
 import { Cursor, FolderProgress } from "./cursor.ts";
 import { selectFolders } from "./folders.ts";
-import { type MailLocation, locationMeta, renderMail } from "./render.ts";
+import type { AttachmentOptions } from "./attachments.ts";
+import { attachmentDocument, type MailLocation, locationMeta, renderMail } from "./render.ts";
 import type { SessionPool } from "./sessions.ts";
 
 export type SyncMode = "incremental" | "full";
@@ -67,6 +68,10 @@ export interface SyncReport {
   /** Mails found on the server in this run's listing (full: all; incremental: new). */
   listed: number;
   uploaded: string[];
+  /** Attachment documents uploaded (counted separately from mails). */
+  attachmentsUploaded: string[];
+  /** Attachments RAGFlow rejected permanently (skipped with a warning). */
+  attachmentsSkipped: { what: string; error: string }[];
   updated: string[];
   deleted: string[];
   /** Deletions held back by the safety threshold. */
@@ -113,6 +118,8 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
     repair: { deleted: [], parsingStarted: [] },
     listed: 0,
     uploaded: [],
+    attachmentsUploaded: [],
+    attachmentsSkipped: [],
     updated: [],
     deleted: [],
     deletionsWithheld: 0,
@@ -180,12 +187,35 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
 
   // 4. Compare with RAGFlow.
   const existing = new Map<string, DocumentInfo>();
+  const attachmentsByParent = new Map<string, DocumentInfo[]>();
   let allDocuments: DocumentInfo[] = [];
+  /** The attachment documents of a mail (full: from the listing; incremental: looked up). */
+  const attachmentDocsOf = async (parentId: string): Promise<DocumentInfo[]> =>
+    mode === "full" ? (attachmentsByParent.get(parentId) ?? []) : dataset.listDocuments({ metadata: { parent_message_id: [parentId] } });
+  /** Apply a mail's location update to the mail document and its attachments. */
+  const updateLocations = async (doc: DocumentInfo, parentId: string, sightings: Sighting[]) => {
+    const meta = updatedMeta(doc.metaFields, sightings, mode === "full");
+    if (!meta) return;
+    if (!dryRun) {
+      await dataset.setMetadata(doc.id, meta);
+      for (const att of await attachmentDocsOf(parentId)) {
+        const attMeta = updatedMeta(att.metaFields, sightings, mode === "full");
+        // Attachments carry no flags of their own.
+        if (attMeta) await dataset.setMetadata(att.id, withoutKey(attMeta, "flags"));
+      }
+    }
+    report.updated.push(doc.name);
+    log.verbose(`[${datasetKey}] update ${doc.name}`);
+  };
   if (mode === "full") {
     allDocuments = await dataset.listDocuments();
     for (const d of allDocuments) {
       const id = d.metaFields["message_id"];
       if (d.metaFields["kind"] === "mail" && typeof id === "string" && !existing.has(id)) existing.set(id, d);
+      const parent = d.metaFields["parent_message_id"];
+      if (d.metaFields["kind"] === "attachment" && typeof parent === "string") {
+        attachmentsByParent.set(parent, [...(attachmentsByParent.get(parent) ?? []), d]);
+      }
     }
   } else {
     const wanted = new Set<string>(serverIds);
@@ -210,13 +240,8 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
     async (group) => {
       const where = describe(group);
       const doc = group.messageId ? existing.get(group.messageId) : undefined;
-      if (doc) {
-        const meta = updatedMeta(doc.metaFields, group.sightings, mode === "full");
-        if (meta) {
-          if (!dryRun) await dataset.setMetadata(doc.id, meta);
-          report.updated.push(doc.name);
-          log.verbose(`[${datasetKey}] update ${doc.name}`);
-        }
+      if (doc && group.messageId) {
+        await updateLocations(doc, group.messageId, group.sightings);
         finish(group);
         return;
       }
@@ -244,6 +269,7 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
         quotes: ds.quotes,
         parentKnown: parentKnown(group),
         body: bodyOptions(ds),
+        attachments: attachmentOptions(ds),
       });
       if (!group.messageId) {
         // Identity of a mail without Message-ID comes from its content hash.
@@ -251,9 +277,7 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
         const known = mode === "full" ? existing.get(id) : (await lookup(dataset, [id]))[0];
         if (known) {
           serverIds.add(id);
-          const meta = updatedMeta(known.metaFields, group.sightings, mode === "full");
-          if (meta && !dryRun) await dataset.setMetadata(known.id, meta);
-          if (meta) report.updated.push(known.name);
+          await updateLocations(known, id, group.sightings);
           finish(group);
           return;
         }
@@ -263,7 +287,43 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
           return;
         }
       }
-      await uploadMail(dataset, rendered.name, rendered.content, rendered.metaFields);
+      // Attachments first, the mail last: an existing mail document then means
+      // "complete", and a retried mail skips attachments already uploaded.
+      const files = rendered.attachments.flatMap((a) => a.files);
+      if (files.length) {
+        const present = new Set((await attachmentDocsOf(rendered.mail.messageId)).map((d) => d.metaFields["attachment_id"]));
+        for (const file of files) {
+          let data = file.data;
+          let extension: string | undefined;
+          if (file.isMail) {
+            // An attached mail is rendered like a mail (its own attachments only listed).
+            const inner = await renderMail(file.data, {
+              locations: [],
+              flags: [],
+              mailLinkBase: config.mail_link_base,
+              quotes: "keep",
+              body: bodyOptions(ds),
+              attachments: { enabled: false },
+            });
+            data = new TextEncoder().encode(inner.content);
+            extension = ".md";
+          }
+          const att = attachmentDocument(file, rendered, extension);
+          if (present.has(att.metaFields["attachment_id"])) continue;
+          try {
+            await uploadDocument(dataset, att.name, data, att.metaFields, file.isMail ? "text/markdown" : file.contentType);
+            report.attachmentsUploaded.push(att.name);
+            log.verbose(`[${datasetKey}]   attachment ${att.name}`);
+          } catch (err) {
+            // RAGFlow refusing the file is permanent: retrying would block the
+            // cursor forever. Network trouble is not: fail the mail, retry later.
+            if (!(err instanceof RagflowError) || err.code === undefined) throw err;
+            report.attachmentsSkipped.push({ what: `${where}: ${file.path}`, error: err.message });
+            log.warn(`[${datasetKey}] attachment ${file.path} of ${where} rejected by RAGFlow: ${err.message}`);
+          }
+        }
+      }
+      await uploadDocument(dataset, rendered.name, new TextEncoder().encode(rendered.content), rendered.metaFields, "text/markdown");
       report.uploaded.push(rendered.name);
       log.verbose(`[${datasetKey}] upload ${rendered.name}`);
       finish(group);
@@ -284,9 +344,16 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
     const keep = new Set<string>();
     const doomed: DocumentInfo[] = [];
     for (const d of allDocuments) {
-      const id = d.metaFields["message_id"];
-      const isMail = d.metaFields["kind"] === "mail" && typeof id === "string";
-      if (isMail && serverIds.has(id) && !keep.has(id)) keep.add(id);
+      const m = d.metaFields;
+      // A mail document is kept if its mail is on the server; an attachment if
+      // its mail is. Each identity only once (later copies are duplicates).
+      const identity =
+        m["kind"] === "mail" && typeof m["message_id"] === "string" && serverIds.has(m["message_id"])
+          ? `mail:${m["message_id"]}`
+          : m["kind"] === "attachment" && typeof m["parent_message_id"] === "string" && serverIds.has(m["parent_message_id"]) && typeof m["attachment_id"] === "string"
+            ? `attachment:${m["attachment_id"]}`
+            : undefined;
+      if (identity && !keep.has(identity)) keep.add(identity);
       else doomed.push(d);
     }
     const safety = options.deletionSafety ?? DELETION_SAFETY;
@@ -309,9 +376,9 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
   return report;
 }
 
-/** Upload one rendered mail completely, or leave nothing behind. */
-async function uploadMail(dataset: DatasetPort, name: string, content: string, meta: MetaFields): Promise<void> {
-  const [doc] = await dataset.upload([{ name, data: new TextEncoder().encode(content), contentType: "text/markdown" }]);
+/** Upload one document completely (file, metadata, parse request), or leave nothing behind. */
+async function uploadDocument(dataset: DatasetPort, name: string, data: Uint8Array, meta: MetaFields, contentType: string): Promise<void> {
+  const [doc] = await dataset.upload([{ name, data, contentType }]);
   if (!doc) throw new Error("RAGFlow did not return the uploaded document");
   try {
     await dataset.setMetadata(doc.id, meta);
@@ -370,6 +437,22 @@ async function lookup(dataset: DatasetPort, ids: string[]): Promise<DocumentInfo
 
 function bodyOptions(ds: DatasetConfig) {
   return { minImageBytes: ds.min_image_bytes, excerpt: ds.excerpt };
+}
+
+function attachmentOptions(ds: DatasetConfig): AttachmentOptions {
+  const a = ds.attachments;
+  return {
+    enabled: a.enabled,
+    maxBytes: a.max_bytes,
+    minImageBytes: ds.min_image_bytes,
+    archiveMaxDepth: a.archive_max_depth,
+    archiveMaxMembers: a.archive_max_members,
+    archiveMaxTotalBytes: a.archive_max_total_bytes,
+  };
+}
+
+function withoutKey(meta: MetaFields, key: string): MetaFields {
+  return Object.fromEntries(Object.entries(meta).filter(([k]) => k !== key));
 }
 
 function describe(group: Group): string {

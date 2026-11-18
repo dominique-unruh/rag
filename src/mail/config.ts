@@ -59,6 +59,16 @@ const datasetSchema = z.strictObject({
   min_image_bytes: z.number().int().nonnegative().default(4096),
   /** Let RAGFlow describe images with the vision model (set when the dataset is created). */
   vision: z.boolean().default(true),
+  /** Attachments as their own documents (PLAN.md §6.3). */
+  attachments: z
+    .strictObject({
+      enabled: z.boolean().default(true),
+      max_bytes: z.number().int().positive().default(20 * 1024 * 1024),
+      archive_max_depth: z.number().int().nonnegative().default(2),
+      archive_max_members: z.number().int().positive().default(200),
+      archive_max_total_bytes: z.number().int().positive().default(200 * 1024 * 1024),
+    })
+    .prefault({}),
 });
 export type DatasetConfig = z.output<typeof datasetSchema>;
 

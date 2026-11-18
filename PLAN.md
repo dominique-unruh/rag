@@ -236,20 +236,36 @@ Attachments: raumplan.pdf, daten.zip (3 files), skizze.tex (not indexed)
 
 ### 6.3 Attachments → separate documents
 
-Every real attachment (not inline images) is listed in the mail's `Attachments:` line.
-In addition:
+Every real attachment (not inline images) is listed in the mail's `Attachments:` line,
+with a note on what happened to it (`daten.zip (3 files indexed)`, `setup.exe (not
+indexed)`, `big.pdf (too large, not indexed)`). In addition (`src/mail/attachments.ts`):
 
-- **Supported by RAGFlow** (PDF, DOCX, XLSX, PPTX, TXT, MD, HTML, CSV, JSON, EPUB,
-  images, …): uploaded as the original file, as its own document. Name:
-  `<filename> (<date> <subject>).<ext>`.
-- **Archives** (`.zip`; `.tar(.gz)`, `.7z` if a library makes it simple):
-  - unpacked by the feeder; each supported member becomes its own document, named
-    `daten.zip/inner.pdf (…)`;
-  - limits on nesting depth, member count and total unpacked size.
-- **Attached `.eml` / `.msg` files**: rendered like a mail (§6.2), as their own document.
-- **Unsupported types** are not uploaded. They are only named in the mail's attachment
-  line, marked "not indexed".
-- Size limit per attachment (configurable). Exact duplicates within one mail are skipped.
+- **Supported by RAGFlow** (by extension: PDF, Office, CSV, JSON, HTML, Markdown, text and
+  code, EPUB, `.msg`, images, audio; no video): uploaded as the original file. Name:
+  `<filename without ext> (<date> <subject>).<ext>`.
+- **Other text formats** (`.tex`, `.bib`, `.ics`, `.vcf`, `.log`, `.xml`, `.yml`, …,
+  or any `text/*` part): uploaded with an extra `.txt` suffix (`paper.tex (…).txt`),
+  so their content is searchable.
+- **Archives**: ZIP, tar and tar.gz are unpacked by the feeder; members are handled like
+  attachments (recursively) and named `daten.zip › dir › file (…).ext`.
+  - Limits (per dataset): nesting depth 2, 200 members, 200 MB unpacked. They are checked
+    against the declared sizes before decompressing (zip bomb protection).
+  - Damaged or encrypted archives, and 7z/RAR, are only listed.
+- **Attached mails** (`.eml`, `message/rfc822`): rendered like a mail (quotes kept, their
+  own attachments only listed) and uploaded as `.md`. Outlook `.msg` goes to RAGFlow
+  as is (it has a parser for it).
+- **Skipped**: images below `min_image_bytes` (logos; not even listed), files over
+  `attachments.max_bytes` (default 20 MB), exact duplicates within one mail.
+- **Order: attachments first, the mail document last.** An existing mail document thus
+  means "complete". Each attachment has an `attachment_id` (parent Message-ID + content
+  hash), so a retried mail skips attachments already uploaded.
+- **Rejected by RAGFlow** (an application error, not a network error): the attachment is
+  skipped with a warning, and the mail is still indexed. Otherwise one broken file would
+  block the cursor forever.
+- Attachment documents follow their mail: location metadata is updated with it, and a
+  full sync deletes them together with it, or as duplicates.
+- Config: `mail.datasets.<key>.attachments: {enabled, max_bytes, archive_max_depth,
+  archive_max_members, archive_max_total_bytes}`.
 
 ### 6.4 Metadata (`meta_fields`)
 
@@ -274,7 +290,7 @@ Mail documents:
 | `source_url` | string | mail-link (via the `mail-link` package) |
 
 Attachment documents:
-- `kind: "attachment"` and `parent_message_id`;
+- `kind: "attachment"`, `attachment_id` (parent Message-ID + content hash) and `parent_message_id`;
 - `filename`, `content_type` and `sha256`;
 - copied from the parent mail: `thread_id`, `date`, `datetime`, `from`, `account`,
   `folder`, `source_url`.
@@ -347,7 +363,7 @@ with a repair step**:
    `return_empty_metadata=true`);
 2. start parsing for documents that were never started.
 
-The mail document is uploaded before its attachments.
+The mail document is uploaded after its attachments (§6.3).
 
 The command does not wait for RAGFlow to finish parsing. `mail status` shows progress.
 Errors are isolated per mail and summarised at the end; the exit code is non-zero if

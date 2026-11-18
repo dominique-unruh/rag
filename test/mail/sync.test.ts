@@ -14,6 +14,9 @@ import { ImapSession } from "../../src/mail/imap.ts";
 import { EXCERPT_HEADING } from "../../src/mail/quotes.ts";
 import { SessionPool } from "../../src/mail/sessions.ts";
 import { type SyncMode, type SyncOptions, type SyncReport, syncDataset } from "../../src/mail/sync.ts";
+import { zipSync } from "fflate";
+import { RagflowError } from "../../src/shared/ragflow/index.ts";
+import { mailWithAttachments, noise } from "../helpers/build-mail.ts";
 import { FakeDataset } from "../helpers/fake-dataset.ts";
 import { type Dovecot, seed, startDovecot } from "../imap-server/dovecot.ts";
 
@@ -288,6 +291,92 @@ describe("robustness", () => {
     expect(r.skippedByLimit).toBe(1);
     const rest = await sync("incremental");
     expect(rest.uploaded).toHaveLength(1);
+  });
+});
+
+describe("attachments", () => {
+  const withAttachments = () =>
+    mailWithAttachments("att@x", "Mit Anhängen", "Siehe Anhang.", [
+      { filename: "bericht.pdf", contentType: "application/pdf", data: "%PDF-1.4 fake" },
+      { filename: "daten.zip", contentType: "application/zip", data: zipSync({ "q3.csv": new TextEncoder().encode("a,b\n1,2") }) },
+      { filename: "weitergeleitet.eml", contentType: "message/rfc822", data: mail("inner@x", "Innen", "Inhalt der weitergeleiteten Mail") },
+      { filename: "setup.exe", contentType: "application/octet-stream", data: noise(200) },
+    ]);
+  const attachments = () => [...dataset.docs.values()].filter((d) => d.meta["kind"] === "attachment");
+
+  it("uploads attachments as their own documents, before the mail", async () => {
+    await seed(server, "alice", "INBOX", [{ raw: withAttachments() }]);
+    const order: string[] = [];
+    dataset.beforeUpload = (f) => void order.push(f.name);
+    const r = await sync("full");
+    expect(r.attachmentsUploaded).toHaveLength(3);
+    expect(order.at(-1)).toMatch(/Mit Anhängen/);
+    const atts = attachments();
+    expect(atts.map((d) => d.meta["filename"]).sort()).toEqual(["bericht.pdf", "daten.zip/q3.csv", "weitergeleitet.eml"]);
+    expect(atts.every((d) => d.meta["parent_message_id"] === "att@x" && d.status === "COMPLETED")).toBe(true);
+    const inner = atts.find((d) => d.meta["filename"] === "weitergeleitet.eml")!;
+    expect(inner.name).toMatch(/\.md$/);
+    expect(inner.content).toContain("Inhalt der weitergeleiteten Mail");
+    expect(dataset.byMessageId("att@x")[0]!.content).toContain("setup.exe (not indexed)");
+  });
+
+  it("after a failure mid-way, the retry uploads only what is missing and the mail last", async () => {
+    await seed(server, "alice", "INBOX", [{ raw: withAttachments() }]);
+    dataset.beforeUpload = (f) => {
+      if (f.name.startsWith("daten.zip")) throw new Error("network down");
+    };
+    const r = await sync("full");
+    expect(r.failed).toHaveLength(1);
+    expect(dataset.byMessageId("att@x")).toEqual([]);
+    expect(attachments()).toHaveLength(1);
+
+    dataset.beforeUpload = () => undefined;
+    const before = dataset.calls.upload;
+    await sync("incremental");
+    expect(dataset.calls.upload - before).toBe(3); // two missing attachments + the mail
+    expect(attachments()).toHaveLength(3);
+    expect(dataset.byMessageId("att@x")).toHaveLength(1);
+  });
+
+  it("skips an attachment RAGFlow rejects, and still indexes the mail", async () => {
+    await seed(server, "alice", "INBOX", [{ raw: withAttachments() }]);
+    dataset.beforeUpload = (f) => {
+      if (f.name.startsWith("bericht")) throw new RagflowError("The file type is not supported", "POST /datasets/x/documents", 200, 102);
+    };
+    const r = await sync("full");
+    expect(r.failed).toEqual([]);
+    expect(r.attachmentsSkipped).toHaveLength(1);
+    expect(dataset.byMessageId("att@x")).toHaveLength(1);
+    expect(attachments()).toHaveLength(2);
+  });
+
+  it("moves attachments' folders with their mail, and deletes them with it", async () => {
+    const [uid] = await seed(server, "alice", "INBOX", [{ raw: withAttachments() }]);
+    await sync("full");
+    const client = await server.client("alice");
+    await client.mailboxCreate("Archiv.2025");
+    await client.mailboxOpen("INBOX");
+    expect(await client.messageMove(String(uid), "Archiv.2025", { uid: true })).toBeTruthy();
+    await client.logout();
+    await sync("full");
+    expect(attachments().every((d) => JSON.stringify(d.meta["folder"]) === '["alice/Archiv/2025"]')).toBe(true);
+
+    const c2 = await server.client("alice");
+    await c2.mailboxOpen("Archiv.2025");
+    await c2.messageDelete("1:*", { uid: true });
+    await c2.logout();
+    const r = await sync("full");
+    expect(r.deleted).toHaveLength(4);
+    expect(dataset.docs.size).toBe(0);
+  });
+
+  it("deletes duplicate attachment documents on a full sync", async () => {
+    await seed(server, "alice", "INBOX", [{ raw: withAttachments() }]);
+    await sync("full");
+    const one = attachments()[0]!;
+    dataset.add({ name: "copy", content: "", meta: { ...one.meta }, status: "COMPLETED" });
+    await sync("full");
+    expect(attachments()).toHaveLength(3);
   });
 });
 

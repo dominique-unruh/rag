@@ -16,7 +16,7 @@ import { Secrets } from "../shared/secrets.ts";
 import { installInterruptHandler } from "../shared/stop.ts";
 import { type DatasetConfig, DEFAULT_MAIL_LINK_BASE, loadMailConfig, type MailConfig } from "./config.ts";
 import { Cursor } from "./cursor.ts";
-import { QUOTE_MODES, type QuoteMode, renderMail } from "./render.ts";
+import { attachmentDocument, QUOTE_MODES, type QuoteMode, renderMail } from "./render.ts";
 import { SessionPool, sessionFactory } from "./sessions.ts";
 import { type SyncReport, syncDataset } from "./sync.ts";
 
@@ -75,9 +75,13 @@ program
       ? doc.content
       : doc.content.replace(/\(data:([^;]+);base64,([A-Za-z0-9+/=]+)\)/g, (_m, type: string, data: string) => `(data:${type};base64,…${data.length} chars…)`);
     process.stdout.write(`name: ${doc.name}\n\n${content}\n--- meta_fields\n${JSON.stringify(doc.metaFields, null, 2)}\n`);
-    if (doc.attachments.length) {
-      process.stdout.write(`--- attachments (separate documents)\n`);
-      for (const a of doc.attachments) process.stdout.write(`${a.filename ?? "(unnamed)"}  ${a.mimeType}  ${a.data.length} bytes\n`);
+    const files = doc.attachments.flatMap((a) => a.files);
+    if (files.length) {
+      process.stdout.write(`--- attachment documents\n`);
+      for (const f of files) {
+        const { name } = attachmentDocument(f, doc, f.isMail ? ".md" : undefined);
+        process.stdout.write(`${name}  (${f.contentType}, ${f.data.length} bytes${f.isMail ? ", rendered as mail" : ""})\n`);
+      }
     }
   });
 

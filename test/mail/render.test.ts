@@ -165,7 +165,7 @@ describe("HTML and images", () => {
     const doc = await render("inline-images.eml");
     expect(doc.content).toMatch(/!\[Kaffeeverbrauch\]\(data:image\/png;base64,[A-Za-z0-9+/=]{1000,}\)/);
     expect(doc.content).not.toContain("Logo");
-    expect(doc.attachments.map((a) => a.filename)).toEqual(["photo.png", "report.pdf", "Bericht, final.txt"]);
+    expect(doc.attachments.map((a) => a.name)).toEqual(["photo.png", "report.pdf", "Bericht, final.txt"]);
     expect(doc.content).toContain("Attachments: photo.png, report.pdf, Bericht, final.txt");
     // RAGFlow splits list values at commas, so the metadata copy avoids them.
     expect(doc.metaFields["attachments"]).toEqual(["photo.png", "report.pdf", "Bericht final.txt"]);

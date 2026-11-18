@@ -42,3 +42,9 @@ mail:
       # excerpt: { target: 800, min: 200, max: 1000 }   # parent excerpt when trimming
       # min_image_bytes: 4096            # smaller inline images are dropped
       # vision: true                     # describe images with the vision model
+      # attachments:                     # attachments as their own documents
+      #   enabled: true
+      #   max_bytes: 20971520            # larger attachments are only listed
+      #   archive_max_depth: 2           # ZIP/tar nesting
+      #   archive_max_members: 200
+      #   archive_max_total_bytes: 209715200

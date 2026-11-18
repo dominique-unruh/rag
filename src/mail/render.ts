@@ -10,7 +10,8 @@
 import { buildMailLink, messageToFields } from "mail-link";
 import type { MetaFields } from "../shared/ragflow/index.ts";
 import { type BodyOptions, renderBody } from "./body.ts";
-import { type MailPart, type ParsedMail, type Person, parseMail, splitParts } from "./parse.ts";
+import { type AttachmentEntry, type AttachmentFile, type AttachmentOptions, expandAttachments } from "./attachments.ts";
+import { type ParsedMail, type Person, parseMail, splitParts } from "./parse.ts";
 
 /** Where a mail was seen; a mail can be in several folders/accounts of one dataset. */
 export interface MailLocation {
@@ -47,6 +48,8 @@ export interface RenderContext {
   parentKnown?: boolean;
   /** Image threshold and excerpt length; `trimQuotes` is decided from `quotes`. */
   body?: Omit<BodyOptions, "trimQuotes">;
+  /** Which attachments become documents (see attachments.ts). */
+  attachments?: AttachmentOptions;
 }
 
 /** Whether to trim the quoted history of `mail` under `context`. */
@@ -68,8 +71,8 @@ export interface MailDocument {
   /** The Markdown text that gets uploaded. */
   content: string;
   metaFields: MetaFields;
-  /** Real attachments (not inline images), to become their own documents. */
-  attachments: MailPart[];
+  /** Real attachments (not inline images): their list entries and the files to index. */
+  attachments: AttachmentEntry[];
   /** The normalised mail, for callers that need more than the document. */
   mail: ParsedMail;
 }
@@ -83,9 +86,11 @@ export function renderParsedMail(mail: ParsedMail, raw: Uint8Array, context: Ren
   const split = splitParts(mail);
   const inline = split.inline;
   // An encrypted mail's parts are ciphertext, not attachments anyone could read.
-  const attachments = mail.encrypted ? [] : split.attachments;
+  const attachments = mail.encrypted
+    ? []
+    : expandAttachments(split.attachments, { minImageBytes: context.body?.minImageBytes ?? 4096, ...context.attachments });
   const link = mailLink(mail, raw, context.mailLinkBase);
-  const attachmentNames = attachments.map(attachmentLabel);
+  const attachmentNames = attachments.map((a) => a.name);
 
   const header: string[] = [`# ${mail.subject || "(no subject)"}`, ""];
   if (mail.from) header.push(`From: ${formatPerson(mail.from)}`);
@@ -93,7 +98,7 @@ export function renderParsedMail(mail: ParsedMail, raw: Uint8Array, context: Ren
   if (mail.cc.length) header.push(`Cc: ${mail.cc.map(formatPerson).join(", ")}`);
   if (mail.date) header.push(`Date: ${formatLocal(mail.date, mail.dateOffsetMinutes)}`);
   if (link) header.push(`Link: ${link}`);
-  if (attachmentNames.length) header.push(`Attachments: ${attachmentNames.join(", ")}`);
+  if (attachments.length) header.push(`Attachments: ${attachments.map((a) => a.label).join(", ")}`);
 
   const body = mail.encrypted
     ? "[This mail is encrypted; its content is not indexed.]"
@@ -106,6 +111,50 @@ export function renderParsedMail(mail: ParsedMail, raw: Uint8Array, context: Ren
     attachments,
     mail,
   };
+}
+
+/**
+ * Name and metadata of the document for one attachment file of `mail`.
+ *
+ * The name puts the attachment first and the mail second, keeping the
+ * extension last because it selects RAGFlow's parser:
+ * `q3.xlsx (2026-11-10 Quartalszahlen).xlsx`. Archive paths use " › " since
+ * RAGFlow names cannot contain "/". The metadata ties the document to its mail
+ * (`parent_message_id`) and copies what is useful for filtering and citing.
+ */
+export function attachmentDocument(
+  file: AttachmentFile,
+  parent: { mail: ParsedMail; metaFields: MetaFields },
+  extension: string = file.uploadName.match(/\.[^.]+$/)?.[0] ?? "",
+): { name: string; metaFields: MetaFields } {
+  const { mail, metaFields: parentMeta } = parent;
+  const date = mail.date ? formatLocal(mail.date, mail.dateOffsetMinutes).slice(0, 10) : "undated";
+  // Drop the extension only if it is the upload extension (so "paper.tex" sent
+  // as text keeps its ".tex": "paper.tex (…).txt").
+  const shown = file.path.replace(/\//g, " › ");
+  const stem = extension && shown.toLowerCase().endsWith(extension.toLowerCase()) ? shown.slice(0, -extension.length) : shown;
+  const context = ` (${date} ${(mail.subject || "(no subject)").replace(/[\p{Cc}/\\]+/gu, " ").replace(/\s+/g, " ").trim()})`;
+  const room = 250 - extension.length - stem.length;
+  const name = room > 12 ? `${stem}${context.slice(0, room)}${context.length > room ? "…)" : ""}${extension}` : `${stem.slice(0, 250 - extension.length)}${extension}`;
+  const meta: MetaFields = {
+    kind: "attachment",
+    attachment_id: attachmentId(mail.messageId, file.sha256),
+    parent_message_id: mail.messageId,
+    // RAGFlow splits values at , ; | (see metaFields).
+    filename: file.path.replace(/\s*[,;|、，；]+\s*/g, " "),
+    content_type: file.contentType,
+    sha256: file.sha256,
+  };
+  for (const key of ["thread_id", "from", "date", "datetime", "source_url", "account", "folder"]) {
+    const v = parentMeta[key];
+    if (v !== undefined) meta[key] = v;
+  }
+  return { name, metaFields: meta };
+}
+
+/** Identity of an attachment document: its mail plus its content. */
+export function attachmentId(parentMessageId: string, sha256: string): string {
+  return `${parentMessageId}#${sha256.slice(0, 32)}`;
 }
 
 /**
@@ -187,9 +236,6 @@ function formatLocal(date: Date, offsetMinutes: number): string {
   return `${local.toISOString().slice(0, 16).replace("T", " ")} ${zone}`;
 }
 
-function attachmentLabel(part: MailPart): string {
-  return part.filename?.trim() || `unnamed ${part.mimeType}`;
-}
 
 /** `\Seen` → `seen`, `$Forwarded` → `forwarded`; `\Recent` is session state and dropped. */
 function normaliseFlags(flags: string[]): string[] {
