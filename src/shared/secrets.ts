@@ -173,9 +173,24 @@ function describe(ref: SecretRef): string {
 /** The OS keyring (Secret Service on Linux) via @napi-rs/keyring. */
 async function systemKeyring(): Promise<KeyringBackend> {
   const { Entry } = await import("@napi-rs/keyring");
+  // The native errors ("Couldn't access platform storage") do not say which entry or why.
+  const explain = (key: string, err: unknown) =>
+    new Error(`desktop keyring not usable for entry "${key}" (is a Secret Service such as GNOME Keyring or KWallet running and unlocked?): ${(err as Error).message}`);
   return {
-    get: (service, key) => new Entry(service, key).getPassword() ?? null,
-    set: (service, key, value) => new Entry(service, key).setPassword(value),
+    get: (service, key) => {
+      try {
+        return new Entry(service, key).getPassword() ?? null;
+      } catch (err) {
+        throw explain(key, err);
+      }
+    },
+    set: (service, key, value) => {
+      try {
+        new Entry(service, key).setPassword(value);
+      } catch (err) {
+        throw explain(key, err);
+      }
+    },
   };
 }
 

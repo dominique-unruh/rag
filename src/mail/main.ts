@@ -291,4 +291,11 @@ function positiveInt(value: string): number {
   return n;
 }
 
-await program.parseAsync();
+try {
+  await program.parseAsync();
+} catch (err) {
+  // Expected failures (config, secrets, network, login) are explained by their
+  // message; a stack trace only with RAG_DEBUG set.
+  process.stderr.write(`error: ${process.env["RAG_DEBUG"] ? ((err as Error).stack ?? String(err)) : ((err as Error).message ?? String(err))}\n`);
+  process.exitCode = 1;
+}
