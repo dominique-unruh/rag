@@ -130,9 +130,6 @@ export function skippedOf(doc: DocumentInfo): string[] {
   return v === undefined ? [] : (Array.isArray(v) ? v : [v]).map(String).filter(Boolean);
 }
 
-/** How many Message-IDs to look up per RAGFlow request. */
-const LOOKUP_BATCH = 50;
-
 export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise<SyncReport> {
   try {
     return await runSync(options, deps);
@@ -244,12 +241,17 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
   log.info(`${tag} ${formatCount(report.listed)} mails in ${listedFolders.size} folders listed (${formatDuration(Date.now() - started)}); comparing with RAGFlow…`);
 
   // 4. Compare with RAGFlow.
+  //
+  // Always by listing every document, in both modes. RAGFlow's metadata
+  // filters (`metadata=…`, `return_empty_metadata`) only see the first 10,000
+  // documents with metadata (Elasticsearch's result window): on the real
+  // dataset a Message-ID lookup missed every document beyond that, so the
+  // sync would have uploaded them again. The plain listing pages through the
+  // database and returns each page's metadata correctly.
   const existing = new Map<string, DocumentInfo>();
   const attachmentsByParent = new Map<string, DocumentInfo[]>();
-  let allDocuments: DocumentInfo[] = [];
-  /** The attachment documents of a mail (full: from the listing; incremental: looked up). */
-  const attachmentDocsOf = async (parentId: string): Promise<DocumentInfo[]> =>
-    mode === "full" ? (attachmentsByParent.get(parentId) ?? []) : dataset.listDocuments({ metadata: { parent_message_id: [parentId] } });
+  /** The attachment documents of a mail, from the listing. */
+  const attachmentDocsOf = async (parentId: string): Promise<DocumentInfo[]> => attachmentsByParent.get(parentId) ?? [];
   /** Apply a mail's location update to the mail document and its attachments. */
   const updateLocations = async (doc: DocumentInfo, parentId: string, sightings: Sighting[]) => {
     const meta = updatedMeta(doc.metaFields, sightings, mode === "full");
@@ -265,31 +267,27 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
     report.updated.push(doc.name);
     log.verbose(`[${datasetKey}] update ${doc.name}`);
   };
-  if (mode === "full") {
-    allDocuments = await dataset.listDocuments();
-    for (const d of allDocuments) {
-      const id = d.metaFields["message_id"];
-      if (d.metaFields["kind"] === "mail" && typeof id === "string" && !existing.has(id)) existing.set(id, d);
-      const parent = d.metaFields["parent_message_id"];
-      if (d.metaFields["kind"] === "attachment" && typeof parent === "string") {
-        attachmentsByParent.set(parent, [...(attachmentsByParent.get(parent) ?? []), d]);
-      }
+  const expectedCount = await dataset.countDocuments();
+  const allDocuments: DocumentInfo[] = [];
+  for await (const d of dataset.documents()) {
+    if (deps.stop.requested) break;
+    allDocuments.push(d);
+    if (allDocuments.length % 100 === 0) {
+      log.status(`${tag} comparing with RAGFlow: ${formatCount(allDocuments.length)} of ${formatCount(expectedCount)} documents listed`);
     }
-  } else {
-    const wanted = new Set<string>(serverIds);
-    for (const g of groups.values()) if (g.inReplyTo[0]) wanted.add(g.inReplyTo[0]);
-    const lookups = await lookup(
-      dataset,
-      [...wanted],
-      (done, total) => log.status(`${tag} comparing with RAGFlow: ${formatCount(done)} of ${formatCount(total)} Message-IDs checked`),
-      deps.stop,
-    );
-    for (const d of lookups) {
-      const id = d.metaFields["message_id"];
-      if (typeof id === "string" && !existing.has(id)) existing.set(id, d);
+    const id = d.metaFields["message_id"];
+    if (d.metaFields["kind"] === "mail" && typeof id === "string" && !existing.has(id)) existing.set(id, d);
+    const parent = d.metaFields["parent_message_id"];
+    if (d.metaFields["kind"] === "attachment" && typeof parent === "string") {
+      attachmentsByParent.set(parent, [...(attachmentsByParent.get(parent) ?? []), d]);
     }
   }
   log.status(undefined);
+  // An incomplete listing would make the sync upload duplicates (or, in full
+  // mode, delete what it missed): better stop.
+  if (!deps.stop.requested && allDocuments.length < expectedCount) {
+    throw new Error(`RAGFlow listed only ${allDocuments.length} of ${expectedCount} documents; not syncing on an incomplete picture`);
+  }
   // Stopped while comparing: the comparison is incomplete, so do nothing with it.
   if (deps.stop.requested) return { ...report, stopped: true };
   const parentKnown = (g: Group) => {
@@ -459,7 +457,7 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
     if (!group.messageId) {
       // Identity of a mail without Message-ID comes from its content hash.
       const id = rendered.mail.messageId;
-      const known = mode === "full" ? existing.get(id) : (await lookup(dataset, [id]))[0];
+      const known = existing.get(id);
       if (known) {
         serverIds.add(id);
         await updateLocations(known, id, group.sightings);
@@ -588,22 +586,6 @@ function asList(v: MetaFields[string] | undefined): string[] {
 function sameSet(a: string[], b: string[]): boolean {
   const sa = new Set(a);
   return sa.size === new Set(b).size && b.every((x) => sa.has(x));
-}
-
-/** Documents whose message_id is one of `ids` (batched exact-match lookups). */
-async function lookup(
-  dataset: DatasetPort,
-  ids: string[],
-  onProgress?: (done: number, total: number) => void,
-  stop?: StopSignal,
-): Promise<DocumentInfo[]> {
-  const found: DocumentInfo[] = [];
-  for (let i = 0; i < ids.length; i += LOOKUP_BATCH) {
-    if (stop?.requested) break;
-    onProgress?.(i, ids.length);
-    found.push(...(await dataset.listDocuments({ metadata: { message_id: ids.slice(i, i + LOOKUP_BATCH) } })));
-  }
-  return found;
 }
 
 function bodyOptions(ds: DatasetConfig) {

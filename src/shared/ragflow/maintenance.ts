@@ -10,7 +10,10 @@
 import type { DatasetInfo, Dataset, DocumentInfo, Ragflow } from "./client.ts";
 
 /** The operations of a dataset the feeders use; {@link Dataset} implements it, tests fake it. */
-export type DatasetPort = Pick<Dataset, "id" | "upload" | "documents" | "listDocuments" | "setMetadata" | "startParsing" | "deleteDocuments">;
+export type DatasetPort = Pick<
+  Dataset,
+  "id" | "upload" | "documents" | "listDocuments" | "countDocuments" | "setMetadata" | "startParsing" | "deleteDocuments"
+>;
 
 export interface OpenDatasetOptions {
   name: string;

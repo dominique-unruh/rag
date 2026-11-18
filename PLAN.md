@@ -422,6 +422,17 @@ anything failed.
 - **API quirks**:
   - dataset creation needs `parse_type: 1` and `parser_id`;
   - model/provider settings need the web session, not the API key.
+  - **Metadata filters break beyond 10,000 documents** (seen 2026-11-18 on the real
+    dataset, 14,124 documents): `return_empty_metadata` reported exactly the 4,124
+    beyond 10,000 as "without metadata", and an exact `message_id` filter found none
+    of 5 sampled documents among them. So the filter seems to consider only 10,000
+    documents (Elasticsearch's default result window), not to cap its results.
+    Consequences: the sync never relies on metadata filters but lists all documents
+    (the plain listing returns each page's `meta_fields` correctly); the repair
+    double-checks "without metadata"; and **chat-side metadata filters (§8) are
+    suspect on big datasets** until checked.
+  - Document names: limit 255 characters (not bytes); duplicates get `(1)` appended;
+    `"` arrives as `%22` (fetch's multipart encoding). See `src/shared/ragflow/names.ts`.
 - **Not used: RAGFlow's built-in `.eml` parser.** Tested in the sandbox:
   - HTML-only mails lose their body;
   - attachments are merged into the mail's document;

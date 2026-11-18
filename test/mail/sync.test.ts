@@ -247,6 +247,20 @@ describe("robustness", () => {
     for (const i of [1, 2, 3]) expect(dataset.byMessageId(`k${i}@x`)).toHaveLength(1);
   });
 
+  it("recognises indexed mails even where RAGFlow's metadata filter fails", async () => {
+    await seed(server, "alice", "INBOX", [1, 2, 3].map((i) => ({ raw: mail(`f${i}@x`, `F${i}`, `f${i}`) })));
+    await sync("incremental");
+    // Simulate RAGFlow: metadata filters find nothing (beyond the 10,000 window).
+    const realDocuments = dataset.documents.bind(dataset);
+    dataset.documents = (options = {}) => realDocuments(options.metadata ? { ...options, metadata: { message_id: ["nothing"] } } : options);
+    await seed(server, "alice", "INBOX", [{ raw: mail("f4@x", "F4", "f4") }]);
+    expect((await sync("incremental")).uploaded).toHaveLength(1);
+    const full = await sync("full");
+    expect(full.uploaded).toHaveLength(0);
+    expect(full.deleted).toHaveLength(0);
+    for (const i of [1, 2, 3, 4]) expect(dataset.byMessageId(`f${i}@x`)).toHaveLength(1);
+  });
+
   it("a failing repair does not stop the sync", async () => {
     dataset.add({ name: "orphan.md", content: "", meta: {}, status: "UNSTART" });
     let calls = 0;

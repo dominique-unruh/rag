@@ -169,8 +169,18 @@ async function showDocument(
     const messageId = ref.text.replace(/^<|>$/g, "");
     if (!messageId.includes("@")) throw new Error(`not a document URL, id or Message-ID: ${input}`);
     for (const dataset of candidates()) {
-      for (const doc of await dataset.listDocuments({ metadata: { message_id: [messageId] } })) found.push({ dataset, doc });
-      for (const doc of await dataset.listDocuments({ metadata: { parent_message_id: [messageId] } })) found.push({ dataset, doc });
+      const hits = [
+        ...(await dataset.listDocuments({ metadata: { message_id: [messageId] } })),
+        ...(await dataset.listDocuments({ metadata: { parent_message_id: [messageId] } })),
+      ];
+      if (hits.length === 0 && (await dataset.countDocuments()) > 9000) {
+        // RAGFlow's metadata filter misses documents beyond the first 10,000 (see sync.ts, step 4).
+        process.stderr.write(`not found by RAGFlow's metadata filter; scanning all documents of ${datasetName(dataset.id)}…\n`);
+        for await (const d of dataset.documents()) {
+          if (d.metaFields["message_id"] === messageId || d.metaFields["parent_message_id"] === messageId) hits.push(d);
+        }
+      }
+      for (const doc of hits) found.push({ dataset, doc });
     }
   }
   if (found.length === 0) throw new Error(`no such document: ${input}`);
@@ -219,6 +229,7 @@ const EMPTY_DATASET: DatasetPort = {
   id: "(not created yet)",
   async *documents() {},
   listDocuments: async () => [],
+  countDocuments: async () => 0,
   upload: async () => {
     throw new Error("dry run: no uploads");
   },

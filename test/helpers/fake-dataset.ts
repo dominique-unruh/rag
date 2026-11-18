@@ -69,6 +69,10 @@ export class FakeDataset implements DatasetPort {
     return out;
   }
 
+  async countDocuments(options: Omit<ListDocumentsOptions, "pageSize"> = {}): Promise<number> {
+    return (await this.listDocuments(options)).length;
+  }
+
   async setMetadata(documentId: string, metaFields: MetaFields): Promise<void> {
     this.calls.setMetadata++;
     this.beforeSetMetadata(documentId);
