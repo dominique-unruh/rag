@@ -236,6 +236,29 @@ describe("robustness", () => {
     expect(dataset.byMessageId("late@x")).toHaveLength(1);
   });
 
+  it("a failing repair does not stop the sync", async () => {
+    dataset.add({ name: "orphan.md", content: "", meta: {}, status: "UNSTART" });
+    let calls = 0;
+    dataset.beforeDelete = () => {
+      // Only the repair's delete fails (the full sync's cleanup later succeeds).
+      if (calls++ === 0) throw new Error("request failed: The operation was aborted due to timeout");
+    };
+    await seed(server, "alice", "INBOX", [{ raw: mail("r@x", "R", "r") }]);
+    const r = await sync("incremental");
+    expect(r.repair.errors).toEqual([expect.stringContaining("aborted due to timeout")]);
+    expect(r.repair.deleted).toEqual([]);
+    expect(dataset.byMessageId("r@x")).toHaveLength(1);
+  });
+
+  it("does not delete many documents without metadata: that is no leftover of an aborted run", async () => {
+    for (let i = 0; i < 3; i++) dataset.add({ name: `bare${i}.md`, content: "", meta: {}, status: "COMPLETED" });
+    const r = await sync("incremental", { deletionSafety: { count: 2, share: 0 } });
+    expect(r.repair.withheld).toBe(3);
+    expect(dataset.docs.size).toBe(3);
+    const forced = await sync("incremental", { deletionSafety: { count: 2, share: 0 }, allowLargeDeletion: true });
+    expect(forced.repair.deleted).toHaveLength(3);
+  });
+
   it("a graceful stop finishes the mail in flight, leaves nothing half-done, and the next run continues", async () => {
     await seed(server, "alice", "INBOX", [1, 2, 3, 4, 5].map((i) => ({ raw: mail(`s${i}@x`, `S${i}`, `s${i}`) })));
     const stop = new StopController();

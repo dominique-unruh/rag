@@ -42,21 +42,82 @@ export function visionParserConfig(): Record<string, unknown> {
   return { [GENERAL_PARSER_COMPONENT]: { enable_vision_enhancement: true } };
 }
 
+/**
+ * Delete documents a few at a time. RAGFlow deletes each document's chunks
+ * from the search index inside the request, so one big request can outlast
+ * the HTTP timeout on a busy server. Stops at the first failure (a timeout may
+ * still have deleted that batch server-side) and reports what is known done.
+ */
+export async function deleteInBatches<D extends { id: string }>(
+  dataset: Pick<DatasetPort, "deleteDocuments">,
+  docs: D[],
+  batchSize = 20,
+): Promise<{ deleted: D[]; error?: string }> {
+  const deleted: D[] = [];
+  for (let i = 0; i < docs.length; i += batchSize) {
+    const batch = docs.slice(i, i + batchSize);
+    try {
+      await dataset.deleteDocuments(batch.map((d) => d.id));
+    } catch (err) {
+      return { deleted, error: (err as Error).message };
+    }
+    deleted.push(...batch);
+  }
+  return { deleted };
+}
+
+export interface RepairOptions {
+  dryRun: boolean;
+  /**
+   * Delete no half-finished uploads at all if there are more than this many.
+   * An aborted run leaves only a handful; many more means something else is
+   * wrong (e.g. metadata lost on the server), and deleting would be the worst
+   * reaction. Default: no limit.
+   */
+  maxDeletions?: number;
+  /** Documents per delete request (big deletes can take minutes on a busy server). Default 20. */
+  batchSize?: number;
+}
+
 export interface RepairReport {
   /** Documents without metadata (half-finished uploads), deleted. */
   deleted: DocumentInfo[];
+  /** Half-finished uploads left alone because there were more than `maxDeletions`. */
+  withheld: number;
   /** Documents whose parsing was never started, now started. */
   parsingStarted: DocumentInfo[];
+  /**
+   * Repair requests that failed. Not fatal: leftovers do not disturb a sync
+   * (a document without metadata is invisible to it), and the next run tries again.
+   */
+  errors: string[];
 }
 
 /**
  * Clean up after an aborted run. With `dryRun`, only report what would be done.
  */
-export async function repairDataset(dataset: DatasetPort, options: { dryRun: boolean }): Promise<RepairReport> {
-  const deleted = await dataset.listDocuments({ withoutMetadata: true });
-  if (!options.dryRun) await dataset.deleteDocuments(deleted.map((d) => d.id));
-  const deletedIds = new Set(deleted.map((d) => d.id));
-  const parsingStarted = (await dataset.listDocuments({ status: ["UNSTART"] })).filter((d) => !deletedIds.has(d.id));
-  if (!options.dryRun && parsingStarted.length) await dataset.startParsing(parsingStarted.map((d) => d.id));
-  return { deleted, parsingStarted };
+export async function repairDataset(dataset: DatasetPort, options: RepairOptions): Promise<RepairReport> {
+  const report: RepairReport = { deleted: [], withheld: 0, parsingStarted: [], errors: [] };
+  const orphans = await dataset.listDocuments({ withoutMetadata: true });
+  const orphanIds = new Set(orphans.map((d) => d.id));
+  if (options.maxDeletions !== undefined && orphans.length > options.maxDeletions) {
+    report.withheld = orphans.length;
+  } else if (options.dryRun) {
+    report.deleted = orphans;
+  } else {
+    const result = await deleteInBatches(dataset, orphans, options.batchSize);
+    report.deleted = result.deleted;
+    if (result.error) report.errors.push(`deleting half-finished uploads: ${result.error}`);
+  }
+  const unstarted = (await dataset.listDocuments({ status: ["UNSTART"] })).filter((d) => !orphanIds.has(d.id));
+  if (unstarted.length && !options.dryRun) {
+    try {
+      await dataset.startParsing(unstarted.map((d) => d.id));
+    } catch (err) {
+      report.errors.push(`starting parsing: ${(err as Error).message}`);
+      return report;
+    }
+  }
+  report.parsingStarted = unstarted;
+  return report;
 }

@@ -29,7 +29,7 @@ import { runPool } from "../shared/pool.ts";
 import { formatCount, formatDuration, remainingMs } from "../shared/progress.ts";
 import { retry } from "../shared/retry.ts";
 import { type DocumentInfo, type MetaFields, RagflowError } from "../shared/ragflow/index.ts";
-import { type DatasetPort, type RepairReport, repairDataset } from "../shared/ragflow/maintenance.ts";
+import { type DatasetPort, deleteInBatches, type RepairReport, repairDataset } from "../shared/ragflow/maintenance.ts";
 import type { StopSignal } from "../shared/stop.ts";
 import type { DatasetConfig, MailConfig } from "./config.ts";
 import { Cursor, FolderProgress } from "./cursor.ts";
@@ -152,7 +152,7 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
   const report: SyncReport = {
     mode: options.mode,
     dryRun,
-    repair: { deleted: [], parsingStarted: [] },
+    repair: { deleted: [], withheld: 0, parsingStarted: [], errors: [] },
     listed: 0,
     uploaded: [],
     attachmentsUploaded: [],
@@ -168,7 +168,17 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
   };
 
   // 1. Repair.
-  report.repair = await repairDataset(dataset, { dryRun });
+  report.repair = await repairDataset(dataset, {
+    dryRun,
+    ...(options.allowLargeDeletion ? {} : { maxDeletions: (options.deletionSafety ?? DELETION_SAFETY).count }),
+  });
+  if (report.repair.withheld) {
+    log.warn(
+      `[${datasetKey}] ${report.repair.withheld} documents have no metadata; an aborted run leaves only a few, so they are not deleted. ` +
+        `Check them (mail show <id>), then re-run with --allow-large-deletion if they are leftovers.`,
+    );
+  }
+  for (const e of report.repair.errors) log.warn(`[${datasetKey}] repair incomplete (continuing; the next run tries again): ${e}`);
 
   // 2. Cursor.
   let previous: Cursor | undefined;
@@ -498,8 +508,13 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
           `Check the folder rules, then re-run with --allow-large-deletion if this is intended.`,
       );
     } else if (doomed.length) {
-      if (!dryRun) await dataset.deleteDocuments(doomed.map((d) => d.id));
-      report.deleted = doomed.map((d) => d.name);
+      const result = dryRun ? { deleted: doomed } : await deleteInBatches(dataset, doomed);
+      report.deleted = result.deleted.map((d) => d.name);
+      if ("error" in result && result.error) {
+        // The rest is found again by the next full sync.
+        report.failed.push({ what: "deleting documents of mails gone from the server", error: result.error });
+        log.error(`[${datasetKey}] deleting documents of mails gone from the server: ${result.error}`);
+      }
     }
   }
 

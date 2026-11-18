@@ -24,6 +24,7 @@ export class FakeDataset implements DatasetPort {
   /** Called before each metadata update / parse request; throw to simulate a failure. */
   beforeSetMetadata: (documentId: string) => void = () => undefined;
   beforeStartParsing: (documentIds: string[]) => void = () => undefined;
+  beforeDelete: (documentIds: string[]) => void = () => undefined;
   readonly calls = { upload: 0, setMetadata: 0, startParsing: 0, delete: 0 };
 
   /** Add a document directly (e.g. a leftover of an aborted run). */
@@ -83,6 +84,7 @@ export class FakeDataset implements DatasetPort {
 
   async deleteDocuments(documentIds: string[]): Promise<void> {
     this.calls.delete++;
+    this.beforeDelete(documentIds);
     for (const id of documentIds) this.docs.delete(id);
   }
 }
