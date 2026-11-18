@@ -463,7 +463,8 @@ For the user's assistants, tried first on the sandbox:
 5. **Attachments and archives** (§6.3).
 6. **OAuth2** for UT. Unit-tested with a mocked token endpoint; the real login is done by
    the user. *Done*: see §5.
-7. **First real run (user)**: one dataset, `--dry-run`, then `--since <recent date>`.
+7. **First real run (user)**: one dataset, `--dry-run --create`, then `--create --limit 50`
+   (`--since` is not implemented; the limit takes the oldest new mails per folder order).
    Check in RAGFlow and the chat, then run the full history, then the other datasets.
 8. **Chat setup** (§8).
 
