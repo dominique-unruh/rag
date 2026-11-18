@@ -26,6 +26,7 @@
  */
 import type { Logger } from "../shared/log.ts";
 import { runPool } from "../shared/pool.ts";
+import { retry } from "../shared/retry.ts";
 import { type DocumentInfo, type MetaFields, RagflowError } from "../shared/ragflow/index.ts";
 import { type DatasetPort, type RepairReport, repairDataset } from "../shared/ragflow/maintenance.ts";
 import type { StopSignal } from "../shared/stop.ts";
@@ -52,7 +53,12 @@ export interface SyncOptions {
   allowLargeDeletion?: boolean;
   /** Override the deletion safety threshold (mainly for tests). */
   deletionSafety?: { count: number; share: number };
+  /** Override the waits between retries of metadata/parse requests (mainly for tests). */
+  retryDelaysMs?: readonly number[];
 }
+
+/** Waits before retrying a failed metadata or parse request. */
+const RETRY_DELAYS_MS = [2_000, 10_000];
 
 export interface SyncDeps {
   dataset: DatasetPort;
@@ -126,6 +132,7 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
   const ds = config.datasets[datasetKey];
   if (!ds) throw new Error(`unknown dataset "${datasetKey}"`);
   const { dataset, log } = deps;
+  const uploadContext = { log, retryDelaysMs: options.retryDelaysMs ?? RETRY_DELAYS_MS };
 
   const report: SyncReport = {
     mode: options.mode,
@@ -288,7 +295,7 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
       const att = attachmentDocument(file, rendered, extension);
       if (present.has(att.metaFields["attachment_id"])) continue;
       try {
-        await uploadDocument(dataset, att.name, data, att.metaFields, file.isMail ? "text/markdown" : file.contentType);
+        await uploadDocument(dataset, att.name, data, att.metaFields, file.isMail ? "text/markdown" : file.contentType, uploadContext);
         report.attachmentsUploaded.push(att.name);
         log.verbose(`[${datasetKey}]   attachment ${att.name}`);
       } catch (err) {
@@ -375,7 +382,7 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
       // "complete", and a retried mail skips attachments already uploaded.
       const skipped = await uploadAttachments(rendered, where);
       const meta = skipped.length ? { ...rendered.metaFields, [SKIPPED_KEY]: skipped } : rendered.metaFields;
-      await uploadDocument(dataset, rendered.name, new TextEncoder().encode(rendered.content), meta, "text/markdown");
+      await uploadDocument(dataset, rendered.name, new TextEncoder().encode(rendered.content), meta, "text/markdown", uploadContext);
       report.uploaded.push(rendered.name);
       log.verbose(`[${datasetKey}] upload ${rendered.name}`);
       finish(group);
@@ -428,20 +435,37 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
   return report;
 }
 
-/** Upload one document completely (file, metadata, parse request), or leave nothing behind. */
-async function uploadDocument(dataset: DatasetPort, name: string, data: Uint8Array, meta: MetaFields, contentType: string): Promise<void> {
+/**
+ * Upload one document completely (file and metadata), or leave nothing behind.
+ * Then request parsing; if that fails, the document is complete anyway and the
+ * next run's repair step starts the parsing.
+ */
+async function uploadDocument(
+  dataset: DatasetPort,
+  name: string,
+  data: Uint8Array,
+  meta: MetaFields,
+  contentType: string,
+  context: { log: Logger; retryDelaysMs: readonly number[] },
+): Promise<void> {
   const [doc] = await dataset.upload([{ name, data, contentType }]);
   if (!doc) throw new Error("RAGFlow did not return the uploaded document");
+  // Setting metadata replaces it as a whole, so repeating it is safe. RAGFlow
+  // reports temporary trouble (e.g. its search index not ready) as errors too.
+  const retryable = { delaysMs: context.retryDelaysMs, onRetry: (err: unknown, n: number) => context.log.verbose(`  retry ${n} for ${name}: ${(err as Error).message}`) };
   try {
-    await dataset.setMetadata(doc.id, meta);
+    await retry(() => dataset.setMetadata(doc.id, meta), retryable);
   } catch (err) {
     // Without metadata the document is an orphan; remove it now (the next
     // run's repair step would, too, if this fails as well).
     await dataset.deleteDocuments([doc.id]).catch(() => undefined);
     throw err;
   }
-  // If this fails, the repair step of the next run starts the parsing.
-  await dataset.startParsing([doc.id]);
+  try {
+    await retry(() => dataset.startParsing([doc.id]), retryable);
+  } catch (err) {
+    context.log.warn(`parsing of ${name} not started (the next sync starts it): ${(err as Error).message}`);
+  }
 }
 
 /**

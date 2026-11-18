@@ -70,7 +70,7 @@ async function sync(mode: SyncMode, extra: Partial<SyncOptions> & { stop?: StopC
   const { stop, ...options } = extra;
   try {
     return await syncDataset(
-      { datasetKey: "test", config, mode, dryRun: false, cursorFile, parallelism: 3, ...options },
+      { datasetKey: "test", config, mode, dryRun: false, cursorFile, parallelism: 3, retryDelaysMs: [1, 1], ...options },
       { dataset, sessions, stop: stop ?? new StopController(), log: memoryLogger() },
     );
   } finally {
@@ -282,6 +282,32 @@ describe("robustness", () => {
     dataset.setMetadata = original;
     await sync("incremental");
     expect(dataset.byMessageId("meta@x")).toHaveLength(1);
+  });
+
+  it("retries temporary metadata failures", async () => {
+    await seed(server, "alice", "INBOX", [{ raw: mail("flaky@x", "Flaky", "flaky") }]);
+    let failures = 2;
+    dataset.beforeSetMetadata = () => {
+      if (failures-- > 0) throw new RagflowError("index already exists", "PATCH /x", 200, 100);
+    };
+    const r = await sync("full");
+    expect(r.failed).toEqual([]);
+    expect(dataset.byMessageId("flaky@x")).toHaveLength(1);
+  });
+
+  it("keeps a document whose parsing could not be started; the next run starts it", async () => {
+    await seed(server, "alice", "INBOX", [{ raw: mail("parse@x", "Parse", "parse") }]);
+    dataset.beforeStartParsing = () => {
+      throw new RagflowError("no shard available", "POST /x/chunks", 200, 100);
+    };
+    const r = await sync("full");
+    expect(r.failed).toEqual([]);
+    expect(r.uploaded).toHaveLength(1);
+    expect(dataset.byMessageId("parse@x")[0]!.status).toBe("UNSTART");
+    dataset.beforeStartParsing = () => undefined;
+    const next = await sync("incremental");
+    expect(next.repair.parsingStarted).toHaveLength(1);
+    expect(dataset.byMessageId("parse@x")[0]!.status).toBe("COMPLETED");
   });
 
   it("respects --limit and leaves the rest for the next run", async () => {

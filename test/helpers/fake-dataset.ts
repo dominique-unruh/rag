@@ -21,6 +21,9 @@ export class FakeDataset implements DatasetPort {
   beforeUpload: (file: UploadFile) => void = () => undefined;
   /** Called after each completed upload (e.g. to request a stop). */
   afterUpload: (doc: FakeDocument) => void = () => undefined;
+  /** Called before each metadata update / parse request; throw to simulate a failure. */
+  beforeSetMetadata: (documentId: string) => void = () => undefined;
+  beforeStartParsing: (documentIds: string[]) => void = () => undefined;
   readonly calls = { upload: 0, setMetadata: 0, startParsing: 0, delete: 0 };
 
   /** Add a document directly (e.g. a leftover of an aborted run). */
@@ -63,6 +66,7 @@ export class FakeDataset implements DatasetPort {
 
   async setMetadata(documentId: string, metaFields: MetaFields): Promise<void> {
     this.calls.setMetadata++;
+    this.beforeSetMetadata(documentId);
     const d = this.docs.get(documentId);
     if (!d) throw new Error(`no document ${documentId}`);
     d.meta = structuredClone(metaFields);
@@ -70,6 +74,7 @@ export class FakeDataset implements DatasetPort {
 
   async startParsing(documentIds: string[]): Promise<void> {
     this.calls.startParsing++;
+    this.beforeStartParsing(documentIds);
     for (const id of documentIds) {
       const d = this.docs.get(id);
       if (d) d.status = "COMPLETED";

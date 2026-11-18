@@ -57,6 +57,6 @@ export async function repairDataset(dataset: DatasetPort, options: { dryRun: boo
   if (!options.dryRun) await dataset.deleteDocuments(deleted.map((d) => d.id));
   const deletedIds = new Set(deleted.map((d) => d.id));
   const parsingStarted = (await dataset.listDocuments({ status: ["UNSTART"] })).filter((d) => !deletedIds.has(d.id));
-  if (!options.dryRun) await dataset.startParsing(parsingStarted.map((d) => d.id));
+  if (!options.dryRun && parsingStarted.length) await dataset.startParsing(parsingStarted.map((d) => d.id));
   return { deleted, parsingStarted };
 }
