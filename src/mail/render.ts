@@ -8,7 +8,7 @@
  * thread navigation and citations.
  */
 import { buildMailLink, messageToFields } from "mail-link";
-import type { MetaFields } from "../shared/ragflow/index.ts";
+import { cleanNamePart, DOCUMENT_NAME_BUDGET, type MetaFields, nameLength, truncateName } from "../shared/ragflow/index.ts";
 import { type BodyOptions, renderBody } from "./body.ts";
 import { type AttachmentEntry, type AttachmentFile, type AttachmentOptions, expandAttachments } from "./attachments.ts";
 import { type ParsedMail, type Person, parseMail, splitParts } from "./parse.ts";
@@ -127,17 +127,25 @@ export function renderParsedMail(mail: ParsedMail, raw: Uint8Array, context: Ren
 export function attachmentDocument(
   file: AttachmentFile,
   parent: { mail: ParsedMail; metaFields: MetaFields },
-  extension: string = file.uploadName.match(/\.[^.]+$/)?.[0] ?? "",
+  uploadExtension: string = file.uploadName.match(/\.[^.]+$/)?.[0] ?? "",
 ): { name: string; metaFields: MetaFields } {
   const { mail, metaFields: parentMeta } = parent;
+  const extension = cleanNamePart(uploadExtension);
   const date = mail.date ? formatLocal(mail.date, mail.dateOffsetMinutes).slice(0, 10) : "undated";
   // Drop the extension only if it is the upload extension (so "paper.tex" sent
   // as text keeps its ".tex": "paper.tex (…).txt").
-  const shown = file.path.replace(/\//g, " › ");
+  const shown = file.path.split("/").map(cleanNamePart).join(" › ");
   const stem = extension && shown.toLowerCase().endsWith(extension.toLowerCase()) ? shown.slice(0, -extension.length) : shown;
-  const context = ` (${date} ${(mail.subject || "(no subject)").replace(/[\p{Cc}/\\]+/gu, " ").replace(/\s+/g, " ").trim()})`;
-  const room = 250 - extension.length - stem.length;
-  const name = room > 12 ? `${stem}${context.slice(0, room)}${context.length > room ? "…)" : ""}${extension}` : `${stem.slice(0, 250 - extension.length)}${extension}`;
+  const context = ` (${date} ${cleanNamePart(mail.subject) || "(no subject)"})`;
+  // The context (which mail it came from) is cut first, then the file name; the extension stays.
+  const budget = DOCUMENT_NAME_BUDGET - nameLength(extension);
+  const room = budget - nameLength(stem);
+  const name =
+    nameLength(context) <= room
+      ? `${stem}${context}${extension}`
+      : room > 12
+        ? `${stem}${truncateName(context, room - 2)}…)${extension}`
+        : `${truncateName(stem, budget)}${extension}`;
   const meta: MetaFields = {
     kind: "attachment",
     attachment_id: attachmentId(mail.messageId, file.sha256),
@@ -223,32 +231,10 @@ function mailLink(mail: ParsedMail, raw: Uint8Array, base: string): string | und
 export function documentName(mail: ParsedMail): string {
   const date = mail.date ? formatLocal(mail.date, mail.dateOffsetMinutes).slice(0, 10) : "undated";
   const sender = mail.from ? mail.from.name || mail.from.address : "unknown sender";
-  const clean = (s: string) => s.replace(/[\p{Cc}/\\]+/gu, " ").replace(/\s+/g, " ").trim();
-  const subject = clean(mail.subject) || "(no subject)";
-  const tail = ` — ${truncateUtf8(clean(sender), 60)}.md`;
+  const subject = cleanNamePart(mail.subject) || "(no subject)";
+  const tail = ` — ${truncateName(cleanNamePart(sender), 60)}.md`;
   const head = `${date} ${subject}`;
-  return `${truncateUtf8(head, MAX_NAME_BYTES - utf8Length(tail))}${tail}`;
-}
-
-/** RAGFlow's limit on document names: it says "characters" but counts UTF-8 bytes. */
-const MAX_NAME_BYTES = 255;
-
-function utf8Length(s: string): number {
-  return Buffer.byteLength(s, "utf8");
-}
-
-/** The longest prefix of `s` that fits in `maxBytes` UTF-8 bytes, without splitting a character. */
-export function truncateUtf8(s: string, maxBytes: number): string {
-  if (utf8Length(s) <= maxBytes) return s;
-  let out = "";
-  let bytes = 0;
-  for (const ch of s) {
-    const n = utf8Length(ch);
-    if (bytes + n > maxBytes) break;
-    out += ch;
-    bytes += n;
-  }
-  return out;
+  return `${truncateName(head, DOCUMENT_NAME_BUDGET - nameLength(tail))}${tail}`;
 }
 
 function formatPerson(p: Person): string {

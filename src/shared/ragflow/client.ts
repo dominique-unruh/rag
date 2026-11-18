@@ -11,6 +11,7 @@
  */
 import { z } from "zod";
 import { RagflowError, RagflowHttp, type HttpOptions, type Query } from "./http.ts";
+import { MAX_DOCUMENT_NAME, nameLength } from "./names.ts";
 import { neutraliseRemoteImages, remoteImageFormat } from "./remote-images.ts";
 
 /** A metadata value: string, number, or a list of those (RAGFlow rejects booleans and nesting). */
@@ -98,7 +99,7 @@ export interface DocumentInfo {
 }
 
 export interface UploadFile {
-  /** Document name in RAGFlow; its extension selects the parser (≤ 255 chars). */
+  /** Document name in RAGFlow; its extension selects the parser (≤ 255 chars, no `"`; see names.ts). */
   name: string;
   data: Uint8Array;
   contentType?: string;
@@ -239,6 +240,10 @@ export class Dataset {
     if (files.length === 0) return [];
     const form = new FormData();
     for (const f of files) {
+      // Fail here with the real reason instead of RAGFlow's puzzling "at most 255
+      // characters" for a name that grows only in transit (see names.ts).
+      if (/["\r\n]/.test(f.name)) throw new Error(`document name contains " or a line break, which RAGFlow would store escaped: ${f.name}`);
+      if (nameLength(f.name) > MAX_DOCUMENT_NAME) throw new Error(`document name longer than ${MAX_DOCUMENT_NAME} characters: ${f.name}`);
       const format = remoteImageFormat(f.name);
       // The copy into a fresh Uint8Array gives Blob the ArrayBuffer-backed view it
       // needs and decouples the request from later changes to the caller's buffer.
