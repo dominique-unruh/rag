@@ -170,7 +170,7 @@ From: Anna Beispiel <anna@example.org>
 To: Bob Muster <bob@example.org>
 Cc: …
 Date: 2026-11-02 10:00 +0100
-Link: <mail-link URL>
+Link: [open mail](<mail-link URL>)
 Attachments: raumplan.pdf, daten.zip (3 files), skizze.tex (not indexed)
 
 <body as Markdown; inline images as data: URIs>

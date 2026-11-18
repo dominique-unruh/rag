@@ -97,7 +97,9 @@ export function renderParsedMail(mail: ParsedMail, raw: Uint8Array, context: Ren
   if (mail.to.length) header.push(`To: ${mail.to.map(formatPerson).join(", ")}`);
   if (mail.cc.length) header.push(`Cc: ${mail.cc.map(formatPerson).join(", ")}`);
   if (mail.date) header.push(`Date: ${formatLocal(mail.date, mail.dateOffsetMinutes)}`);
-  if (link) header.push(`Link: ${link}`);
+  // A Markdown link: viewers show a short label instead of the long URL, and the
+  // chat model still sees the URL (to cite it). Parentheses would end the link early.
+  if (link) header.push(`Link: [open mail](${link.replace(/\(/g, "%28").replace(/\)/g, "%29").replace(/ /g, "%20")})`);
   if (attachments.length) header.push(`Attachments: ${attachments.map((a) => a.label).join(", ")}`);
 
   const body = mail.encrypted

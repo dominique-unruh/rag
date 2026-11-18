@@ -20,7 +20,7 @@ describe("plain-text reply", () => {
     expect(doc.content).toContain("To: Bob Muster <bob@example.org>, Clara Test <clara@example.org>");
     expect(doc.content).toContain("Cc: team@example.org");
     expect(doc.content).toContain("Date: 2026-11-02 10:00 +0100");
-    expect(doc.content).toMatch(/^Link: https:\/\/mail-link\.example\.org\/#reply-2%40example\.org&/m);
+    expect(doc.content).toMatch(/^Link: \[open mail\]\(https:\/\/mail-link\.example\.org\/#reply-2%40example\.org&[^()\s]*\)$/m);
   });
 
   it("builds the metadata of PLAN.md §6.4", async () => {
