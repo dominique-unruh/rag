@@ -114,10 +114,25 @@ mail:                          # only read by the mail command
   2. an optional file;
   3. an interactive prompt (TTY only), whose answer is then stored in the keyring.
 - `--reauth` re-asks for stored secrets.
-- Microsoft 365 (UT) uses OAuth2 XOAUTH2:
-  - first login is interactive in the browser;
-  - the refresh token is stored owner-only;
-  - it is refreshed silently on later runs.
+- Microsoft 365 (UT) uses OAuth2 XOAUTH2 (`src/shared/oauth.ts`, decided at milestone 6):
+  - **Client**: Thunderbird's public client ID by default (no Azure app registration;
+    tenants that allow Thunderbird allow it); `oauth.client_id` / `oauth.tenant`
+    override it. Scopes `https://outlook.office.com/IMAP.AccessAsUser.All offline_access`.
+  - **First login**: `mail login -a <account>` (or the first sync on a terminal).
+    Browser only: authorization code + PKCE with a loopback redirect
+    `http://localhost:<random port>`; the URL is also printed. No device-code flow
+    (often blocked by tenants). `login_hint` preselects the account. Ctrl-C aborts;
+    times out after 5 minutes.
+  - **Refresh token in the keyring**, key `oauth:<host>:<username>` (override:
+    `oauth.token_key`). Rotated tokens are written back before use.
+  - The access token lives only in memory and is refreshed when <5 min remain
+    (connections opened late in a long run). One refresh is shared by concurrent
+    connections.
+  - Without a terminal, a missing or revoked login is an error that names `mail login`.
+    `--reauth` asks whether to keep the stored login.
+  - Tested against a fake provider, and end to end with Dovecot checking tokens by
+    introspection. Whether Microsoft accepts the loopback redirect for Thunderbird's
+    client ID is only verified by the first real login.
 - Secrets are never logged.
 - Detailed design (keyring service and key names, token storage location) is decided at
   milestone 1/6. The user wants the same *behaviour* as before; whether to keep the old
@@ -130,7 +145,8 @@ mail:                          # only read by the mail command
 ```
 mail sync [--full] [--dataset D…] [--dry-run] [--create] [--limit N]
           [--parallelism N] [--allow-large-deletion] [--reauth] [--verbose] [-c config]
-mail status [--dataset D…]       # documents per dataset, parse progress, cursor state
+mail status [--dataset D…] [--skipped]   # documents per dataset, parse progress, cursor state
+mail login --account A…          # OAuth2 sign-in (auth: xoauth2), then a test IMAP login
 mail render <file.eml>           # print the generated document; for debugging
 ```
 
@@ -446,7 +462,7 @@ For the user's assistants, tried first on the sandbox:
    `--dry-run`, `status`.
 5. **Attachments and archives** (§6.3).
 6. **OAuth2** for UT. Unit-tested with a mocked token endpoint; the real login is done by
-   the user.
+   the user. *Done*: see §5.
 7. **First real run (user)**: one dataset, `--dry-run`, then `--since <recent date>`.
    Check in RAGFlow and the chat, then run the full history, then the other datasets.
 8. **Chat setup** (§8).

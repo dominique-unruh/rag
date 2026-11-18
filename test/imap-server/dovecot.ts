@@ -31,10 +31,27 @@ export interface Dovecot {
 
 const DOVECOT = "/usr/sbin/dovecot";
 
+export interface DovecotOptions {
+  /**
+   * Also accept XOAUTH2 logins, checking the bearer token by POSTing
+   * `token=<token>` to this URL (OAuth2 token introspection, RFC 7662). It must
+   * answer `{"active": true, "username": "<user>"}` for a valid token.
+   */
+  oauth2IntrospectionUrl?: string;
+}
+
 /** Start a server with the given users (each gets an empty INBOX plus Sent/Trash/Spam). */
-export async function startDovecot(users: TestUser[]): Promise<Dovecot> {
+export async function startDovecot(users: TestUser[], options: DovecotOptions = {}): Promise<Dovecot> {
   const dir = mkdtempSync(path.join(tmpdir(), "dovecot-test-"));
   for (const sub of ["run", "state", "home"]) mkdirSync(path.join(dir, sub));
+  const oauth = options.oauth2IntrospectionUrl;
+  if (oauth) {
+    writeFileSync(
+      path.join(dir, "oauth2.conf.ext"),
+      `introspection_mode = post\nintrospection_url = ${oauth}\nusername_attribute = username\nactive_attribute = active\nactive_value = true\n`,
+    );
+  }
+  const oauthPassdb = oauth ? `passdb {\n  driver = oauth2\n  mechanisms = xoauth2\n  args = ${dir}/oauth2.conf.ext\n}\n` : "";
   const port = await freePort();
   const me = userInfo();
   // Dovecot hands its sockets to this group; an unprivileged user can only use its own.
@@ -49,11 +66,11 @@ protocols = imap
 listen = 127.0.0.1
 ssl = no
 disable_plaintext_auth = no
-auth_mechanisms = plain login
+auth_mechanisms = plain login${oauth ? " xoauth2" : ""}
 default_internal_user = ${me.username}
 default_internal_group = ${group}
 default_login_user = ${me.username}
-passdb {
+${oauthPassdb}passdb {
   driver = passwd-file
   args = scheme=PLAIN username_format=%u ${dir}/passwd
 }

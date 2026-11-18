@@ -7,6 +7,7 @@
  */
 import { z } from "zod";
 import { configSection, type ConfigFile } from "../shared/config.ts";
+import { microsoftEndpoints, type OAuthClientConfig } from "../shared/oauth.ts";
 import { secretRefSchema, type SecretRef } from "../shared/secrets.ts";
 import { QUOTE_MODES } from "./render.ts";
 
@@ -15,6 +16,16 @@ export const DEFAULT_MAIL_LINK_BASE = "https://qis.rwth-aachen.de/people/unruh/t
 
 /** Folder glob list: `*` matches within one level, `**` across levels; levels are separated by "/". */
 const folderGlobs = z.array(z.string().min(1));
+
+/**
+ * Mozilla Thunderbird's registered public client id for Microsoft 365. Not a
+ * secret (it names the app, not the user); using it avoids registering an
+ * Azure app, and tenants that allow Thunderbird allow it.
+ */
+export const THUNDERBIRD_CLIENT_ID = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
+
+/** IMAP access as the signed-in user, plus a refresh token. The resource is outlook.office.com, not the IMAP host. */
+export const MICROSOFT_IMAP_SCOPES = ["https://outlook.office.com/IMAP.AccessAsUser.All", "offline_access"];
 
 export const accountSchema = z.strictObject({
   host: z.string().min(1),
@@ -30,6 +41,17 @@ export const accountSchema = z.strictObject({
   auth: z.enum(["password", "plain", "login", "xoauth2"]).default("password"),
   /** Default: keyring entry `imap:<host>:<username>` (the name the earlier tool used). */
   password: secretRefSchema.optional(),
+  /** OAuth2 settings for `auth: xoauth2` (all optional). */
+  oauth: z
+    .strictObject({
+      /** App identity; default: Thunderbird's public client, which many Microsoft 365 tenants allow. */
+      client_id: z.string().min(1).default(THUNDERBIRD_CLIENT_ID),
+      /** Microsoft tenant: "common", "organizations", a domain or a tenant id. */
+      tenant: z.string().min(1).default("common"),
+      /** Keyring key of the refresh token; default `oauth:<host>:<username>`. */
+      token_key: z.string().min(1).optional(),
+    })
+    .optional(),
   /** Folders of this account never synced, whatever a dataset selects. */
   exclude_folders: folderGlobs.default([]),
 });
@@ -83,6 +105,14 @@ export const mailConfigSchema = z
     datasets: z.record(z.string(), datasetSchema),
   })
   .superRefine((cfg, ctx) => {
+    for (const [id, account] of Object.entries(cfg.accounts)) {
+      if (account.auth === "xoauth2" && account.password) {
+        ctx.addIssue({ code: "custom", path: ["accounts", id, "password"], message: "not used with auth: xoauth2" });
+      }
+      if (account.auth !== "xoauth2" && account.oauth) {
+        ctx.addIssue({ code: "custom", path: ["accounts", id, "oauth"], message: "only used with auth: xoauth2" });
+      }
+    }
     for (const [id, ds] of Object.entries(cfg.datasets)) {
       ds.sources.forEach((s, i) => {
         if (!(s.account in cfg.accounts)) {
@@ -107,4 +137,20 @@ export function loadMailConfig(config: ConfigFile): MailConfig {
 /** The secret reference for an account's password (explicit, or the default keyring entry). */
 export function passwordRef(account: AccountConfig): SecretRef {
   return account.password ?? { keyring: `imap:${account.host}:${account.username}` };
+}
+
+/** OAuth2 client settings for an `auth: xoauth2` account (Microsoft 365). */
+export function oauthClient(account: AccountConfig): OAuthClientConfig {
+  return {
+    endpoints: microsoftEndpoints(account.oauth?.tenant ?? "common"),
+    clientId: account.oauth?.client_id ?? THUNDERBIRD_CLIENT_ID,
+    scopes: MICROSOFT_IMAP_SCOPES,
+    // Preselects the right account on the sign-in page.
+    authorizeParams: { login_hint: account.username },
+  };
+}
+
+/** Keyring key of an `auth: xoauth2` account's refresh token. */
+export function oauthTokenKey(account: AccountConfig): string {
+  return account.oauth?.token_key ?? `oauth:${account.host}:${account.username}`;
 }

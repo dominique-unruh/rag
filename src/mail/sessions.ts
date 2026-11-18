@@ -6,21 +6,40 @@
  * select. So every worker borrows a connection exclusively. Connections are
  * opened lazily per account (at most `parallelism` per account) and reused.
  */
+import { OAuthSession } from "../shared/oauth.ts";
 import type { Secrets } from "../shared/secrets.ts";
-import { type AccountConfig, passwordRef } from "./config.ts";
+import type { StopSignal } from "../shared/stop.ts";
+import { type AccountConfig, oauthClient, oauthTokenKey, passwordRef } from "./config.ts";
 import { type ImapCredential, ImapSession } from "./imap.ts";
 
 /** Opens a logged-in session for an account (injected so tests can use a local server). */
 export type SessionFactory = (accountId: string) => Promise<ImapSession>;
 
-/** The real factory: credentials from the keyring/file/prompt, then connect. */
-export function sessionFactory(accounts: Record<string, AccountConfig>, secrets: Secrets): SessionFactory {
+/** The OAuth2 login of an `auth: xoauth2` account. */
+export function accountOAuth(accountId: string, account: AccountConfig, secrets: Secrets, stop?: StopSignal): OAuthSession {
+  return new OAuthSession(oauthClient(account), {
+    secrets,
+    tokenKey: oauthTokenKey(account),
+    label: `${account.username} at ${account.host} (${accountId})`,
+    ...(stop ? { stop } : {}),
+  });
+}
+
+/** The real factory: credentials from the keyring/file/prompt or OAuth2, then connect. */
+export function sessionFactory(accounts: Record<string, AccountConfig>, secrets: Secrets, stop?: StopSignal): SessionFactory {
   const credentials = new Map<string, Promise<ImapCredential>>();
+  const logins = new Map<string, OAuthSession>();
   return async (accountId) => {
     const account = accounts[accountId];
     if (!account) throw new Error(`unknown account "${accountId}"`);
     if (account.auth === "xoauth2") {
-      throw new Error(`account "${accountId}": OAuth2 (xoauth2) is not supported yet (PLAN.md milestone 6)`);
+      // One login per account; it refreshes the access token when needed (connections opened late in a long run).
+      let login = logins.get(accountId);
+      if (!login) {
+        login = accountOAuth(accountId, account, secrets, stop);
+        logins.set(accountId, login);
+      }
+      return ImapSession.connect(account, { accessToken: await login.accessToken() });
     }
     // Ask for each password once, even if several connections open at the same time.
     let credential = credentials.get(accountId);

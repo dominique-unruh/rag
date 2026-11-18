@@ -3,6 +3,7 @@
  *
  *   mail sync     sync IMAP folders into RAGFlow datasets (incremental or --full)
  *   mail status   show what is in the datasets and the cursor state
+ *   mail login    OAuth2 sign-in for Microsoft 365 accounts (auth: xoauth2)
  *   mail render   show the document generated for one .eml file (debugging)
  */
 import { readFileSync, statSync } from "node:fs";
@@ -17,7 +18,8 @@ import { installInterruptHandler } from "../shared/stop.ts";
 import { type DatasetConfig, DEFAULT_MAIL_LINK_BASE, loadMailConfig, type MailConfig } from "./config.ts";
 import { Cursor } from "./cursor.ts";
 import { attachmentDocument, QUOTE_MODES, type QuoteMode, renderMail } from "./render.ts";
-import { SessionPool, sessionFactory } from "./sessions.ts";
+import { ImapSession } from "./imap.ts";
+import { accountOAuth, SessionPool, sessionFactory } from "./sessions.ts";
 import { skippedOf, type SyncReport, syncDataset } from "./sync.ts";
 
 const program = new Command("mail").description("Sync IMAP mailboxes into RAGFlow datasets");
@@ -36,7 +38,7 @@ program
   .option("--limit <n>", "upload at most n new mails per dataset", positiveInt)
   .option("--parallelism <n>", "mails processed at once (default: mail.parallelism)", positiveInt)
   .option("--allow-large-deletion", "let a full sync delete more documents than the safety limit")
-  .option("--reauth", "ask whether to keep each stored password")
+  .option("--reauth", "ask whether to keep each stored password and OAuth2 login")
   .option("-v, --verbose", "log every mail and folder")
   .action(async (opts: SyncCliOptions) => {
     process.exitCode = await runSync(opts);
@@ -52,6 +54,31 @@ program
     const { configFile, mail, secrets } = setup(opts.config, false);
     const ragflow = await connectRagflow(configFile, secrets);
     for (const [key, ds] of datasetKeys(mail, opts.dataset)) await printStatus(ragflow, configFile, mail, key, ds, opts.skipped ?? false);
+  });
+
+program
+  .command("login")
+  .description("sign in (again) with OAuth2 for accounts with auth: xoauth2, and test the IMAP login")
+  .addOption(configOption)
+  .requiredOption("-a, --account <key...>", "accounts (keys under mail.accounts)")
+  .action(async (opts: { config?: string; account: string[] }) => {
+    const { mail, secrets } = setup(opts.config, false);
+    const { signal, dispose } = installInterruptHandler();
+    try {
+      for (const id of opts.account) {
+        const account = mail.accounts[id];
+        if (!account) throw new Error(`unknown account "${id}" (configured: ${Object.keys(mail.accounts).join(", ")})`);
+        if (account.auth !== "xoauth2") throw new Error(`account "${id}" does not use OAuth2 (auth: ${account.auth})`);
+        const login = accountOAuth(id, account, secrets, signal);
+        await login.login();
+        const session = await ImapSession.connect(account, { accessToken: await login.accessToken() });
+        const folders = await session.listFolders();
+        await session.close();
+        process.stdout.write(`${id}: IMAP login works (${folders.length} folders)\n`);
+      }
+    } finally {
+      dispose();
+    }
   });
 
 program
@@ -126,7 +153,7 @@ async function runSync(opts: SyncCliOptions): Promise<number> {
       if (signal.requested) break;
       const cursorFile = cursorPath(configFile, mail, key);
       const release = acquireLock(`${cursorFile}.lock`);
-      const sessions = new SessionPool(sessionFactory(mail.accounts, secrets), opts.parallelism ?? mail.parallelism);
+      const sessions = new SessionPool(sessionFactory(mail.accounts, secrets, signal), opts.parallelism ?? mail.parallelism);
       try {
         let target: DatasetPort;
         const existing = await ragflow.findDataset(ds.name);

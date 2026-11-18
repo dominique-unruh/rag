@@ -111,6 +111,16 @@ export class Secrets {
     );
   }
 
+  /**
+   * Whether to use a stored credential that is not resolved through {@link get}
+   * (e.g. an OAuth login): with `--reauth` on a terminal the user is asked,
+   * otherwise it is always kept.
+   */
+  async keepStored(label: string): Promise<boolean> {
+    if (!this.reauth || !this.interactive) return true;
+    return this.prompter.confirm(`Use stored ${label}?`, true);
+  }
+
   /** Store a secret in the keyring (e.g. a rotated OAuth refresh token). */
   async store(key: string, value: string): Promise<void> {
     (await this.keyring()).set(this.service, key, value);

@@ -30,6 +30,17 @@ mail:
       # auth: password                   # password | plain | login | xoauth2
       # password: { keyring: "imap:imap.example.org:alice@example.org" }   # this is the default
       exclude_folders: [Spam, Trash]     # globs: * within a level, ** across levels
+    # Microsoft 365: OAuth2. Sign in once with `npm run mail -- login -a m365`
+    # (opens the browser); the refresh token is kept in the keyring under
+    # "oauth:<host>:<username>" and later runs refresh it silently.
+    # m365:
+    #   host: outlook.office365.com
+    #   username: alice@example.org
+    #   auth: xoauth2
+    #   oauth:                           # all optional
+    #     client_id: 9e5f94bc-e8a4-4e73-b8be-63364c29d753   # default: Thunderbird's public client
+    #     tenant: common                 # or your domain / tenant id
+    #   exclude_folders: [Deleted Items, Junk Email]
 
   # Where mail goes. Each source picks folders of one account.
   datasets:
