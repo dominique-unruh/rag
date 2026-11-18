@@ -78,8 +78,7 @@ ragflow:                       # shared by all commands
 mail:                          # only read by the mail command
   parallelism: 4
   accounts:
-    unruh-de:   { host: imap.ionos.de, username: dominique@unruh.de,
-                  exclude_folders: [Spam, Papierkorb] }
+    unruh-de:   { host: imap.ionos.de, username: dominique@unruh.de }
     centroid:   { host: centroid.qis.rwth-aachen.de, username: unruh }
     rwth:       { host: mail.rwth-aachen.de, username: ja466310@cs.rwth-aachen.de,
                   exclude_folders: [Spam, Deleted Items, Trash] }
