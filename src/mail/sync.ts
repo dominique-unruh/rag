@@ -33,7 +33,7 @@ import type { DatasetConfig, MailConfig } from "./config.ts";
 import { Cursor, FolderProgress } from "./cursor.ts";
 import { selectFolders } from "./folders.ts";
 import type { AttachmentOptions } from "./attachments.ts";
-import { attachmentDocument, type MailLocation, locationMeta, renderMail } from "./render.ts";
+import { attachmentDocument, attachmentHash, type MailDocument, type MailLocation, locationMeta, renderMail } from "./render.ts";
 import type { SessionPool } from "./sessions.ts";
 
 export type SyncMode = "incremental" | "full";
@@ -70,8 +70,10 @@ export interface SyncReport {
   uploaded: string[];
   /** Attachment documents uploaded (counted separately from mails). */
   attachmentsUploaded: string[];
-  /** Attachments RAGFlow rejected permanently (skipped with a warning). */
+  /** Attachments RAGFlow rejected in this run (remembered on the mail, retried by the next full sync). */
   attachmentsSkipped: { what: string; error: string }[];
+  /** Attachments skipped earlier that this full sync retried (or would retry). */
+  attachmentsRetried: number;
   updated: string[];
   deleted: string[];
   /** Deletions held back by the safety threshold. */
@@ -103,6 +105,19 @@ interface Group {
 /** Deleting more than this many documents, and more than this share, needs --allow-large-deletion. */
 const DELETION_SAFETY = { count: 50, share: 0.1 };
 
+/**
+ * Mail metadata listing attachments RAGFlow rejected, by `attachmentHash`
+ * (not the full attachment_id: Message-IDs may contain `,;|`, where RAGFlow
+ * splits list values).
+ */
+export const SKIPPED_KEY = "skipped_attachments";
+
+/** The attachment hashes skipped for a mail document. */
+export function skippedOf(doc: DocumentInfo): string[] {
+  const v = doc.metaFields[SKIPPED_KEY];
+  return v === undefined ? [] : (Array.isArray(v) ? v : [v]).map(String).filter(Boolean);
+}
+
 /** How many Message-IDs to look up per RAGFlow request. */
 const LOOKUP_BATCH = 50;
 
@@ -120,6 +135,7 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
     uploaded: [],
     attachmentsUploaded: [],
     attachmentsSkipped: [],
+    attachmentsRetried: 0,
     updated: [],
     deleted: [],
     deletionsWithheld: 0,
@@ -230,6 +246,81 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
     return parent !== undefined && (serverIds.has(parent) || existing.has(parent));
   };
 
+  /** Render a mail the way this dataset is configured. */
+  const render = (raw: Uint8Array, group: Group) =>
+    renderMail(raw, {
+      locations: group.sightings.map((s): MailLocation => ({ account: s.account, folder: s.folderName })),
+      flags: group.sightings.flatMap((s) => s.flags),
+      mailLinkBase: config.mail_link_base,
+      quotes: ds.quotes,
+      parentKnown: parentKnown(group),
+      body: bodyOptions(ds),
+      attachments: attachmentOptions(ds),
+    });
+
+  /**
+   * Upload a mail's attachment documents that are not in RAGFlow yet (with
+   * `only`: just those whose hash is listed). Returns the hashes of
+   * attachments RAGFlow rejected; they go into the mail's metadata, so the
+   * next full sync retries them and `mail status --skipped` lists them.
+   */
+  const uploadAttachments = async (rendered: MailDocument, where: string, only?: Set<string>): Promise<string[]> => {
+    const files = rendered.attachments.flatMap((a) => a.files).filter((f) => !only || only.has(attachmentHash(f.sha256)));
+    if (!files.length) return [];
+    const present = new Set((await attachmentDocsOf(rendered.mail.messageId)).map((d) => d.metaFields["attachment_id"]));
+    const skipped: string[] = [];
+    for (const file of files) {
+      let data = file.data;
+      let extension: string | undefined;
+      if (file.isMail) {
+        // An attached mail is rendered like a mail (its own attachments only listed).
+        const inner = await renderMail(file.data, {
+          locations: [],
+          flags: [],
+          mailLinkBase: config.mail_link_base,
+          quotes: "keep",
+          body: bodyOptions(ds),
+          attachments: { enabled: false },
+        });
+        data = new TextEncoder().encode(inner.content);
+        extension = ".md";
+      }
+      const att = attachmentDocument(file, rendered, extension);
+      if (present.has(att.metaFields["attachment_id"])) continue;
+      try {
+        await uploadDocument(dataset, att.name, data, att.metaFields, file.isMail ? "text/markdown" : file.contentType);
+        report.attachmentsUploaded.push(att.name);
+        log.verbose(`[${datasetKey}]   attachment ${att.name}`);
+      } catch (err) {
+        // An error answer from RAGFlow may be permanent (file refused) or
+        // temporary (server trouble); we cannot tell. Retrying at once would
+        // block the cursor if permanent, so the mail is indexed without it and
+        // the attachment is remembered for the next full sync. Network
+        // trouble fails the whole mail (retried on the next run).
+        if (!(err instanceof RagflowError) || err.code === undefined) throw err;
+        skipped.push(attachmentHash(file.sha256));
+        report.attachmentsSkipped.push({ what: `${where}: ${file.path}`, error: err.message });
+        log.warn(`[${datasetKey}] attachment ${file.path} of ${where} rejected by RAGFlow (retried on the next --full sync): ${err.message}`);
+      }
+    }
+    return skipped;
+  };
+
+  /** Full sync: upload the attachments skipped earlier; returns the document with updated metadata. */
+  const retrySkipped = async (doc: DocumentInfo, group: Group, where: string): Promise<DocumentInfo> => {
+    const hashes = skippedOf(doc);
+    report.attachmentsRetried += hashes.length;
+    if (dryRun) return doc;
+    const first = group.sightings[0];
+    const raw = first && (await deps.sessions.with(first.account, (s) => s.fetchRaw(first.folderPath, first.uid)));
+    if (!raw) return doc;
+    const still = await uploadAttachments(await render(raw, group), where, new Set(hashes));
+    const meta = withoutKey(doc.metaFields, SKIPPED_KEY);
+    if (still.length) meta[SKIPPED_KEY] = still;
+    await dataset.setMetadata(doc.id, meta);
+    return { ...doc, metaFields: meta };
+  };
+
   // 5. Process.
   let uploadSlots = options.limit ?? Number.POSITIVE_INFINITY;
   const finish = (g: Group) => {
@@ -239,8 +330,9 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
     groups.values(),
     async (group) => {
       const where = describe(group);
-      const doc = group.messageId ? existing.get(group.messageId) : undefined;
+      let doc = group.messageId ? existing.get(group.messageId) : undefined;
       if (doc && group.messageId) {
+        if (mode === "full" && skippedOf(doc).length) doc = await retrySkipped(doc, group, where);
         await updateLocations(doc, group.messageId, group.sightings);
         finish(group);
         return;
@@ -262,15 +354,7 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
         finish(group);
         return;
       }
-      const rendered = await renderMail(raw, {
-        locations: group.sightings.map((s): MailLocation => ({ account: s.account, folder: s.folderName })),
-        flags: group.sightings.flatMap((s) => s.flags),
-        mailLinkBase: config.mail_link_base,
-        quotes: ds.quotes,
-        parentKnown: parentKnown(group),
-        body: bodyOptions(ds),
-        attachments: attachmentOptions(ds),
-      });
+      const rendered = await render(raw, group);
       if (!group.messageId) {
         // Identity of a mail without Message-ID comes from its content hash.
         const id = rendered.mail.messageId;
@@ -289,41 +373,9 @@ export async function syncDataset(options: SyncOptions, deps: SyncDeps): Promise
       }
       // Attachments first, the mail last: an existing mail document then means
       // "complete", and a retried mail skips attachments already uploaded.
-      const files = rendered.attachments.flatMap((a) => a.files);
-      if (files.length) {
-        const present = new Set((await attachmentDocsOf(rendered.mail.messageId)).map((d) => d.metaFields["attachment_id"]));
-        for (const file of files) {
-          let data = file.data;
-          let extension: string | undefined;
-          if (file.isMail) {
-            // An attached mail is rendered like a mail (its own attachments only listed).
-            const inner = await renderMail(file.data, {
-              locations: [],
-              flags: [],
-              mailLinkBase: config.mail_link_base,
-              quotes: "keep",
-              body: bodyOptions(ds),
-              attachments: { enabled: false },
-            });
-            data = new TextEncoder().encode(inner.content);
-            extension = ".md";
-          }
-          const att = attachmentDocument(file, rendered, extension);
-          if (present.has(att.metaFields["attachment_id"])) continue;
-          try {
-            await uploadDocument(dataset, att.name, data, att.metaFields, file.isMail ? "text/markdown" : file.contentType);
-            report.attachmentsUploaded.push(att.name);
-            log.verbose(`[${datasetKey}]   attachment ${att.name}`);
-          } catch (err) {
-            // RAGFlow refusing the file is permanent: retrying would block the
-            // cursor forever. Network trouble is not: fail the mail, retry later.
-            if (!(err instanceof RagflowError) || err.code === undefined) throw err;
-            report.attachmentsSkipped.push({ what: `${where}: ${file.path}`, error: err.message });
-            log.warn(`[${datasetKey}] attachment ${file.path} of ${where} rejected by RAGFlow: ${err.message}`);
-          }
-        }
-      }
-      await uploadDocument(dataset, rendered.name, new TextEncoder().encode(rendered.content), rendered.metaFields, "text/markdown");
+      const skipped = await uploadAttachments(rendered, where);
+      const meta = skipped.length ? { ...rendered.metaFields, [SKIPPED_KEY]: skipped } : rendered.metaFields;
+      await uploadDocument(dataset, rendered.name, new TextEncoder().encode(rendered.content), meta, "text/markdown");
       report.uploaded.push(rendered.name);
       log.verbose(`[${datasetKey}] upload ${rendered.name}`);
       finish(group);

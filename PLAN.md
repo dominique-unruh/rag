@@ -261,7 +261,10 @@ indexed)`, `big.pdf (too large, not indexed)`). In addition (`src/mail/attachmen
   hash), so a retried mail skips attachments already uploaded.
 - **Rejected by RAGFlow** (an application error, not a network error): the attachment is
   skipped with a warning, and the mail is still indexed. Otherwise one broken file would
-  block the cursor forever.
+  block the cursor forever. Such errors can also be temporary, so the mail document
+  records the skipped attachments (`skipped_attachments`: their content hashes) and
+  every full sync retries them, dropping the ones that now succeed. The sync summary
+  lists the skipped files; `mail status --skipped` lists affected mails.
 - Attachment documents follow their mail: location metadata is updated with it, and a
   full sync deletes them together with it, or as duplicates.
 - Config: `mail.datasets.<key>.attachments: {enabled, max_bytes, archive_max_depth,

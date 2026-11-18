@@ -154,7 +154,12 @@ export function attachmentDocument(
 
 /** Identity of an attachment document: its mail plus its content. */
 export function attachmentId(parentMessageId: string, sha256: string): string {
-  return `${parentMessageId}#${sha256.slice(0, 32)}`;
+  return `${parentMessageId}#${attachmentHash(sha256)}`;
+}
+
+/** The content part of an attachment_id (unique within one mail). */
+export function attachmentHash(sha256: string): string {
+  return sha256.slice(0, 32);
 }
 
 /**

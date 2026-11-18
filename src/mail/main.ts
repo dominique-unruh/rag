@@ -18,7 +18,7 @@ import { type DatasetConfig, DEFAULT_MAIL_LINK_BASE, loadMailConfig, type MailCo
 import { Cursor } from "./cursor.ts";
 import { attachmentDocument, QUOTE_MODES, type QuoteMode, renderMail } from "./render.ts";
 import { SessionPool, sessionFactory } from "./sessions.ts";
-import { type SyncReport, syncDataset } from "./sync.ts";
+import { skippedOf, type SyncReport, syncDataset } from "./sync.ts";
 
 const program = new Command("mail").description("Sync IMAP mailboxes into RAGFlow datasets");
 
@@ -47,10 +47,11 @@ program
   .description("show document counts per dataset and the cursor state")
   .addOption(configOption)
   .addOption(datasetOption)
-  .action(async (opts: { config?: string; dataset?: string[] }) => {
+  .option("--skipped", "also list mails with attachments RAGFlow refused (lists all documents: slow on big datasets)")
+  .action(async (opts: { config?: string; dataset?: string[]; skipped?: boolean }) => {
     const { configFile, mail, secrets } = setup(opts.config, false);
     const ragflow = await connectRagflow(configFile, secrets);
-    for (const [key, ds] of datasetKeys(mail, opts.dataset)) await printStatus(ragflow, configFile, mail, key, ds);
+    for (const [key, ds] of datasetKeys(mail, opts.dataset)) await printStatus(ragflow, configFile, mail, key, ds, opts.skipped ?? false);
   });
 
 program
@@ -185,6 +186,11 @@ function printReport(log: Logger, key: string, r: SyncReport): void {
   if (r.repair.deleted.length || r.repair.parsingStarted.length) {
     log.info(`[${key}] repair: ${r.repair.deleted.length} half-finished uploads ${would}deleted, parsing ${would}started for ${r.repair.parsingStarted.length}`);
   }
+  if (r.attachmentsRetried) log.info(`[${key}] ${r.attachmentsRetried} previously skipped attachments ${r.dryRun ? "would be " : ""}retried`);
+  if (r.attachmentsSkipped.length) {
+    log.warn(`[${key}] ${r.attachmentsSkipped.length} attachments skipped (RAGFlow refused them); a --full sync retries them:`);
+    for (const s of r.attachmentsSkipped) log.warn(`  ${s.what}: ${s.error}`);
+  }
   if (r.dryRun) {
     for (const [label, items] of [["upload", r.uploaded], ["update", r.updated], ["delete", r.deleted]] as const) {
       for (const item of items.slice(0, 20)) log.info(`  ${label}: ${item}`);
@@ -193,7 +199,7 @@ function printReport(log: Logger, key: string, r: SyncReport): void {
   }
 }
 
-async function printStatus(ragflow: Ragflow, configFile: ConfigFile, mail: MailConfig, key: string, ds: DatasetConfig): Promise<void> {
+async function printStatus(ragflow: Ragflow, configFile: ConfigFile, mail: MailConfig, key: string, ds: DatasetConfig, listSkipped: boolean): Promise<void> {
   const info = await ragflow.findDataset(ds.name);
   if (!info) {
     process.stdout.write(`${key}: dataset "${ds.name}" does not exist yet\n`);
@@ -221,6 +227,15 @@ async function printStatus(ragflow: Ragflow, configFile: ConfigFile, mail: MailC
     `${key}: "${ds.name}" — ${total} documents: ${done} parsed, ${busy} in progress, ${failed} failed, ${unstarted} not started` +
       `${noMeta ? `, ${noMeta} without metadata (repaired on next sync)` : ""}; ${cursorInfo}\n`,
   );
+  if (listSkipped) {
+    const affected = (await dataset.listDocuments()).filter((d) => d.metaFields["kind"] === "mail" && skippedOf(d).length);
+    process.stdout.write(
+      affected.length
+        ? `  mails with skipped attachments (a --full sync retries them; the sync log names the files):\n` +
+            affected.map((d) => `    ${d.name}: ${skippedOf(d).length}\n`).join("")
+        : "  no skipped attachments\n",
+    );
+  }
 }
 
 function setup(configPath: string | undefined, reauth: boolean): { configFile: ConfigFile; mail: MailConfig; secrets: Secrets } {

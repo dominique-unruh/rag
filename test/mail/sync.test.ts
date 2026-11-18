@@ -348,6 +348,35 @@ describe("attachments", () => {
     expect(r.attachmentsSkipped).toHaveLength(1);
     expect(dataset.byMessageId("att@x")).toHaveLength(1);
     expect(attachments()).toHaveLength(2);
+    expect(dataset.byMessageId("att@x")[0]!.meta["skipped_attachments"]).toHaveLength(1);
+  });
+
+  it("remembers rejected attachments on the mail and retries them on the next full sync", async () => {
+    await seed(server, "alice", "INBOX", [{ raw: withAttachments() }]);
+    let refuse = true;
+    dataset.beforeUpload = (f) => {
+      if (refuse && f.name.startsWith("bericht")) throw new RagflowError("storage hiccup", "POST /datasets/x/documents", 200, 100);
+    };
+    await sync("full");
+    // An incremental run does not look at existing mails.
+    await seed(server, "alice", "INBOX", [{ raw: mail("other@x", "Andere", "x") }]);
+    await sync("incremental");
+    expect(attachments()).toHaveLength(2);
+
+    // Still refused: stays remembered.
+    const again = await sync("full");
+    expect(again.attachmentsRetried).toBe(1);
+    expect(again.attachmentsSkipped).toHaveLength(1);
+    expect(dataset.byMessageId("att@x")[0]!.meta["skipped_attachments"]).toHaveLength(1);
+
+    refuse = false;
+    const before = dataset.calls.upload;
+    const r = await sync("full");
+    expect(r.attachmentsRetried).toBe(1);
+    expect(dataset.calls.upload - before).toBe(1);
+    expect(attachments()).toHaveLength(3);
+    expect(dataset.byMessageId("att@x")[0]!.meta["skipped_attachments"]).toBeUndefined();
+    expect((await sync("full")).attachmentsRetried).toBe(0);
   });
 
   it("moves attachments' folders with their mail, and deletes them with it", async () => {
