@@ -80,12 +80,10 @@ mail:                          # only read by the mail command
   accounts:
     unruh-de:   { host: imap.ionos.de, username: dominique@unruh.de }
     centroid:   { host: centroid.qis.rwth-aachen.de, username: unruh }
-    rwth:       { host: mail.rwth-aachen.de, username: ja466310@cs.rwth-aachen.de,
-                  exclude_folders: [Spam, Deleted Items, Trash] }
-    qis-office: { host: mail.rwth-aachen.de, username: fkt_qis-office@informatik.rwth-aachen.de,
-                  exclude_folders: [Spam, Deleted Items, Trash] }
-    ut:         { host: outlook.office365.com, username: unruh@ut.ee, auth: xoauth2,
-                  exclude_folders: [Deleted Items, Junk Email] }
+    rwth:       { host: mail.rwth-aachen.de, username: ja466310@cs.rwth-aachen.de }
+    qis-office: { host: mail.rwth-aachen.de, username: fkt_qis-office@informatik.rwth-aachen.de }
+    ut:         { host: outlook.office365.com, username: unruh@ut.ee, auth: xoauth2 }
+    # No folder is skipped (user decision 2026-11-18): Spam and Trash are synced too.
   datasets:
     private: { name: "Mail – privat",
                sources: [ { account: unruh-de },
