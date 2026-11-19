@@ -389,10 +389,10 @@ async function printStatus(ragflow: Ragflow, configFile: ConfigFile, mail: MailC
 }
 
 /**
- * The sync finds already-indexed mails with a metadata filter (`message_id`).
- * When RAGFlow's metadata bookkeeping is off (see findDocumentsWithoutMetadata),
- * check on a sample whether that lookup still finds those documents; if not,
- * the sync would upload them again.
+ * Whether RAGFlow's metadata filter still has its 10,000-document limit
+ * (https://github.com/infiniflow/ragflow/issues/16524): a sample of the
+ * documents it misreports is looked up by Message-ID. The sync lists all
+ * documents instead, so this is information (for the chat), not a blocker.
  */
 async function checkMetadataLookup(dataset: Dataset, docs: DocumentInfo[]): Promise<void> {
   const sample = docs.filter((d) => typeof d.metaFields["message_id"] === "string").slice(0, 5);
@@ -404,8 +404,10 @@ async function checkMetadataLookup(dataset: Dataset, docs: DocumentInfo[]): Prom
   process.stdout.write(
     sample.length === 0
       ? "  (no mail among them to test the Message-ID lookup with)\n"
-      : `  Message-ID lookup finds ${found} of ${sample.length} sampled such documents` +
-          (found === sample.length ? " (good: the sync recognises them)\n" : " (BAD: the sync would upload them again; stop syncing)\n"),
+      : `  RAGFlow's Message-ID filter finds ${found} of ${sample.length} sampled such documents` +
+          (found === sample.length
+            ? " (fixed on the server)\n"
+            : " (RAGFlow's 10,000 limit, issue #16524; the sync does not depend on it, but chat metadata filters may miss documents)\n"),
   );
 }
 
