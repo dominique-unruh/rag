@@ -504,6 +504,19 @@ describe("attachments", () => {
     expect(dataset.docs.size).toBe(0);
   });
 
+  it("gives attachments their mail's flags, and catches up attachments uploaded without them", async () => {
+    await seed(server, "alice", "INBOX", [{ raw: withAttachments(), flags: ["\\Seen"] }]);
+    await sync("full");
+    expect(attachments().every((d) => JSON.stringify(d.meta["flags"]) === '["seen"]')).toBe(true);
+
+    // Uploaded by an older version: the mail is up to date, its attachments lack flags.
+    for (const d of attachments()) delete d.meta["flags"];
+    const r = await sync("full");
+    expect(r.updated).toHaveLength(1);
+    expect(attachments().every((d) => JSON.stringify(d.meta["flags"]) === '["seen"]')).toBe(true);
+    expect((await sync("full")).updated).toEqual([]);
+  });
+
   it("deletes duplicate attachment documents on a full sync", async () => {
     await seed(server, "alice", "INBOX", [{ raw: withAttachments() }]);
     await sync("full");

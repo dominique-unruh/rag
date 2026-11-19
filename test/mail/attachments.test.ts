@@ -129,6 +129,6 @@ describe("attachment documents", () => {
       folder: ["acc/INBOX"],
       source_url: expect.stringMatching(/^https:\/\/l\.example\/#att-1%40example\.org/),
     });
-    expect(docs[0]!.metaFields["flags"]).toBeUndefined();
+    expect(docs[0]!.metaFields["flags"]).toEqual(["seen"]);
   });
 });

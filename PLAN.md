@@ -311,7 +311,8 @@ Attachment documents:
 - `kind: "attachment"`, `attachment_id` (parent Message-ID + content hash) and `parent_message_id`;
 - `filename`, `content_type` and `sha256`;
 - copied from the parent mail: `thread_id`, `date`, `datetime`, `from`, `account`,
-  `folder`, `source_url`.
+  `folder`, `flags`, `source_url`. The location fields (`account`, `folder`, `flags`)
+  follow the mail's on every sync, so a chat filter on them finds the attachments too.
 
 Constraints (verified in the v1.0.0 code):
 - **Lists are fine**: filters match each element separately (`=`, `in`, `contains`, …).

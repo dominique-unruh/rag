@@ -155,7 +155,7 @@ export function attachmentDocument(
     content_type: file.contentType,
     sha256: file.sha256,
   };
-  for (const key of ["thread_id", "from", "date", "datetime", "source_url", "account", "folder"]) {
+  for (const key of ["thread_id", "from", "date", "datetime", "source_url", "account", "folder", "flags"]) {
     const v = parentMeta[key];
     if (v !== undefined) meta[key] = v;
   }

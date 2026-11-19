@@ -252,17 +252,22 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
   const attachmentsByParent = new Map<string, DocumentInfo[]>();
   /** The attachment documents of a mail, from the listing. */
   const attachmentDocsOf = async (parentId: string): Promise<DocumentInfo[]> => attachmentsByParent.get(parentId) ?? [];
-  /** Apply a mail's location update to the mail document and its attachments. */
+  /**
+   * Apply a mail's location update to the mail document and its attachments.
+   * Each attachment is checked on its own, not only when the mail changed: an
+   * attachment can lag behind its mail (uploaded before attachments carried
+   * `flags`, or a run aborted between the mail's and its attachments' update).
+   */
   const updateLocations = async (doc: DocumentInfo, parentId: string, sightings: Sighting[]) => {
     const meta = updatedMeta(doc.metaFields, sightings, mode === "full");
-    if (!meta) return;
+    const attUpdates = (await attachmentDocsOf(parentId)).flatMap((att) => {
+      const attMeta = updatedMeta(att.metaFields, sightings, mode === "full");
+      return attMeta ? [{ id: att.id, meta: attMeta }] : [];
+    });
+    if (!meta && !attUpdates.length) return;
     if (!dryRun) {
-      await dataset.setMetadata(doc.id, meta);
-      for (const att of await attachmentDocsOf(parentId)) {
-        const attMeta = updatedMeta(att.metaFields, sightings, mode === "full");
-        // Attachments carry no flags of their own.
-        if (attMeta) await dataset.setMetadata(att.id, withoutKey(attMeta, "flags"));
-      }
+      if (meta) await dataset.setMetadata(doc.id, meta);
+      for (const u of attUpdates) await dataset.setMetadata(u.id, u.meta);
     }
     report.updated.push(doc.name);
     log.verbose(`[${datasetKey}] update ${doc.name}`);
