@@ -350,6 +350,13 @@ The two modes:
     they get new UIDs.
   - Skip Message-IDs that already exist in the dataset. If this folder or account is new
     for that mail, only PATCH `folder`/`account`.
+  - Which Message-IDs exist is looked up by metadata filter, for just the mails seen
+    (and their parents), in batches of 50: a few requests instead of listing the
+    whole dataset (minutes on 36k documents). Two exceptions list every document
+    instead: more than 2,000 Message-IDs to look up, and RAGFlow's metadata filters
+    being unreliable (unpatched server, §7). The latter is checked at the start of
+    every incremental run with two counts: unpatched RAGFlow reports at least
+    `total − 10,000` documents "without metadata", a patched one only real leftovers.
   - Never deletes. Flag changes and removals are only picked up by a full sync.
 - **Full** (`--full`):
   - List every mail (UID, Message-ID, flags) in every source folder of the dataset, plus
@@ -385,10 +392,12 @@ past finished mails, so the next run processes those mails again.
 **Upload is not atomic.** RAGFlow's upload call takes no metadata, so a mail needs three
 calls: upload, set `meta_fields`, start parsing. An abort can therefore leave a document
 without metadata, or one that was never parsed. **Every run (incremental and full) starts
-with a repair step**:
-1. delete documents without metadata (the document list can return exactly those:
-   `return_empty_metadata=true`);
-2. start parsing for documents that were never started.
+with a repair step**, working from the listing of all documents where the sync makes
+one anyway (one walk through the dataset per run, not three), else from the filters
+`return_empty_metadata` and `run=UNSTART` (only used where they are reliable):
+1. delete documents without metadata (decided by each document's listed `meta_fields`,
+   never by the filter's answer alone, which is wrong on unpatched servers, §7);
+2. start parsing for documents that were never started (status `UNSTART`).
 
 The mail document is uploaded after its attachments (§6.3).
 
@@ -426,12 +435,19 @@ anything failed.
   - **Metadata filters break beyond 10,000 documents** (seen 2026-11-18 on the real
     dataset, 14,124 documents): `return_empty_metadata` reported exactly the 4,124
     beyond 10,000 as "without metadata", and an exact `message_id` filter found none
-    of 5 sampled documents among them. So the filter seems to consider only 10,000
-    documents (Elasticsearch's default result window), not to cap its results.
-    Consequences: the sync never relies on metadata filters but lists all documents
-    (the plain listing returns each page's `meta_fields` correctly); the repair
-    double-checks "without metadata"; and **chat-side metadata filters (§8) are
-    suspect on big datasets** until checked.
+    of 5 sampled documents among them. Cause (found in the source, 2026-11-24): every
+    metadata filter, document-list and chat-side alike, is built from one
+    Elasticsearch query with a hard-coded `size: 10000`
+    (`SearchMetadataByKBs(…, 10000)`), so RAGFlow only ever sees 10,000 metadata
+    records. Still so on `main` (2026-11-23).
+    Fix: our patch to RAGFlow's Elasticsearch engine (pages with `search_after`;
+    tested against Elasticsearch 8.11.3 with 12,345 records), deployed on our
+    server 2026-11-24; `mail status` then showed 0 without metadata on rwth.
+    Consequences: a full sync lists all documents (the plain listing returns each
+    page's `meta_fields` correctly); an incremental sync uses metadata lookups only
+    after checking the filters are reliable (§6.5), so an unpatched server costs
+    time, never duplicates; and **chat-side metadata filters (§8) need the patch** on
+    datasets beyond 10,000 documents.
   - Document names: limit 255 characters (not bytes); duplicates get `(1)` appended;
     `"` arrives as `%22` (fetch's multipart encoding). See `src/shared/ragflow/names.ts`.
 - **Not used: RAGFlow's built-in `.eml` parser.** Tested in the sandbox:

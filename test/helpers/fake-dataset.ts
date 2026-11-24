@@ -53,12 +53,15 @@ export class FakeDataset implements DatasetPort {
   }
 
   async *documents(options: ListDocumentsOptions = {}): AsyncGenerator<DocumentInfo> {
-    let withMeta = 0;
+    // Unpatched RAGFlow's bug: both metadata filters are built from the first
+    // `metadataFilterCap` documents with metadata; the others look like
+    // documents without metadata, and no `metadata=` filter finds them.
+    const known = new Set<string>();
+    for (const d of this.docs.values()) if (Object.keys(d.meta).length && known.size < this.metadataFilterCap) known.add(d.id);
     for (const d of [...this.docs.values()]) {
-      // RAGFlow's bug: only the first `metadataFilterCap` documents with metadata are known to this filter.
-      if (options.withoutMetadata && Object.keys(d.meta).length && withMeta++ < this.metadataFilterCap) continue;
+      if (options.withoutMetadata && known.has(d.id)) continue;
       if (options.status?.length && !options.status.includes(d.status as never)) continue;
-      if (options.metadata && !matches(d.meta, options.metadata)) continue;
+      if (options.metadata && !(known.has(d.id) && matches(d.meta, options.metadata))) continue;
       yield info(d);
     }
   }

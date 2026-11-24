@@ -46,21 +46,6 @@ export function visionParserConfig(): Record<string, unknown> {
 }
 
 /**
- * Documents that really have no metadata.
- *
- * RAGFlow's own filter for this (`return_empty_metadata`) is wrong on big
- * datasets: in a dataset with 14,124 documents it reported 4,124 without
- * metadata, i.e. it only knew 10,000 with metadata, which is Elasticsearch's
- * default result window. Deleting its answer would destroy good documents.
- * The `meta_fields` returned with each listed document are looked up for that
- * page only (so presumably right); the filter's answer is checked against them.
- */
-export async function findDocumentsWithoutMetadata(dataset: Pick<DatasetPort, "listDocuments">): Promise<DocumentInfo[]> {
-  const candidates = await dataset.listDocuments({ withoutMetadata: true });
-  return candidates.filter((d) => Object.keys(d.metaFields).length === 0);
-}
-
-/**
  * Delete documents a few at a time. RAGFlow deletes each document's chunks
  * from the search index inside the request, so one big request can outlast
  * the HTTP timeout on a busy server. Stops at the first failure (a timeout may
@@ -113,10 +98,19 @@ export interface RepairReport {
 
 /**
  * Clean up after an aborted run. With `dryRun`, only report what would be done.
+ *
+ * `documents` must contain at least every document without metadata and
+ * every unstarted one; the repair works from their listed `meta_fields` and
+ * status. Callers pass either a complete listing (which they make anyway), or,
+ * where RAGFlow's filters are reliable, the answers of `return_empty_metadata`
+ * and `run=UNSTART`. Unpatched RAGFlow's `return_empty_metadata` is wrong on
+ * big datasets (in a dataset with 14,124 documents it reported 4,124 without
+ * metadata: it only knew 10,000 with metadata), so the listed `meta_fields`
+ * decide, never the filter: deleting its answer would destroy good documents.
  */
-export async function repairDataset(dataset: DatasetPort, options: RepairOptions): Promise<RepairReport> {
+export async function repairDataset(dataset: DatasetPort, documents: readonly DocumentInfo[], options: RepairOptions): Promise<RepairReport> {
   const report: RepairReport = { deleted: [], withheld: 0, parsingStarted: [], errors: [] };
-  const orphans = await findDocumentsWithoutMetadata(dataset);
+  const orphans = documents.filter((d) => Object.keys(d.metaFields).length === 0);
   const orphanIds = new Set(orphans.map((d) => d.id));
   if (options.maxDeletions !== undefined && orphans.length > options.maxDeletions) {
     report.withheld = orphans.length;
@@ -127,7 +121,7 @@ export async function repairDataset(dataset: DatasetPort, options: RepairOptions
     report.deleted = result.deleted;
     if (result.error) report.errors.push(`deleting half-finished uploads: ${result.error}`);
   }
-  const unstarted = (await dataset.listDocuments({ status: ["UNSTART"] })).filter((d) => !orphanIds.has(d.id));
+  const unstarted = documents.filter((d) => d.status === "UNSTART" && !orphanIds.has(d.id));
   if (unstarted.length && !options.dryRun) {
     try {
       await dataset.startParsing(unstarted.map((d) => d.id));

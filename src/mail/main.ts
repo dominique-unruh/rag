@@ -355,7 +355,7 @@ async function printStatus(ragflow: Ragflow, configFile: ConfigFile, mail: MailC
     count({ status: ["UNSTART"] }),
     count({ withoutMetadata: true }),
   ]);
-  // RAGFlow's count is wrong on big datasets (see findDocumentsWithoutMetadata); check it.
+  // RAGFlow's count is wrong on big datasets (see repairDataset); check it.
   const candidates = reportedNoMeta ? await dataset.listDocuments({ withoutMetadata: true }) : [];
   const misreported = candidates.filter((d) => Object.keys(d.metaFields).length > 0);
   const noMeta = candidates.length - misreported.length;

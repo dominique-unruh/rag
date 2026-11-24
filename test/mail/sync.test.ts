@@ -247,19 +247,26 @@ describe("robustness", () => {
     for (const i of [1, 2, 3]) expect(dataset.byMessageId(`k${i}@x`)).toHaveLength(1);
   });
 
-  it("recognises indexed mails even where RAGFlow's metadata filter fails", async () => {
-    await seed(server, "alice", "INBOX", [1, 2, 3].map((i) => ({ raw: mail(`f${i}@x`, `F${i}`, `f${i}`) })));
+  it("walks the dataset once per run: repair and comparison share one listing", async () => {
+    await seed(server, "alice", "INBOX", [1, 2].map((i) => ({ raw: mail(`w${i}@x`, `W${i}`, `w${i}`) })));
     await sync("incremental");
-    // Simulate RAGFlow: metadata filters find nothing (beyond the 10,000 window).
+    dataset.add({ name: "orphan.md", content: "", meta: {}, status: "UNSTART" });
+    const walks: unknown[] = [];
     const realDocuments = dataset.documents.bind(dataset);
-    dataset.documents = (options = {}) => realDocuments(options.metadata ? { ...options, metadata: { message_id: ["nothing"] } } : options);
-    await seed(server, "alice", "INBOX", [{ raw: mail("f4@x", "F4", "f4") }]);
-    expect((await sync("incremental")).uploaded).toHaveLength(1);
-    const full = await sync("full");
-    expect(full.uploaded).toHaveLength(0);
-    expect(full.deleted).toHaveLength(0);
-    for (const i of [1, 2, 3, 4]) expect(dataset.byMessageId(`f${i}@x`)).toHaveLength(1);
+    dataset.documents = (options = {}) => {
+      walks.push(options);
+      return realDocuments(options);
+    };
+    // The fake counts by listing; the real count is a single request, so it is no walk.
+    dataset.countDocuments = async () => dataset.docs.size;
+    const r = await sync("full");
+    // One unfiltered walk (filtered listings would mean a second walk on a big dataset).
+    expect(walks).toEqual([{}]);
+    // The orphan is deleted by the repair, and not counted again by the full sync's deletion step.
+    expect(r.repair.deleted).toHaveLength(1);
+    expect(r.deleted).toHaveLength(0);
   });
+
 
   it("a failing repair does not stop the sync", async () => {
     dataset.add({ name: "orphan.md", content: "", meta: {}, status: "UNSTART" });
@@ -524,6 +531,101 @@ describe("attachments", () => {
     dataset.add({ name: "copy", content: "", meta: { ...one.meta }, status: "COMPLETED" });
     await sync("full");
     expect(attachments()).toHaveLength(3);
+  });
+});
+
+describe("finding indexed mails: lookups or listing", () => {
+  /** Record every unfiltered walk through the dataset (filtered lookups are not walks). */
+  const countWalks = () => {
+    const walks = { full: 0 };
+    const realDocuments = dataset.documents.bind(dataset);
+    dataset.documents = (options = {}) => {
+      if (!options.metadata && !options.withoutMetadata && !options.status) walks.full++;
+      return realDocuments(options);
+    };
+    // The fake counts by listing; the real count is a single request, so it is no walk.
+    dataset.countDocuments = async (options = {}) => {
+      const docs = [];
+      for await (const d of realDocuments(options)) docs.push(d);
+      return docs.length;
+    };
+    return walks;
+  };
+  /** Message-ID of the third mail document: the one the fake's filters miss with `metadataFilterCap = 2`. */
+  const invisibleToFilters = () => {
+    const third = [...dataset.docs.values()].filter((d) => d.meta["kind"] === "mail")[2];
+    return (third!.meta["message_id"] as string).replace(/^<|>$/g, "");
+  };
+
+  it("an incremental run looks up just the mails it sees, and still recognises indexed mails, attachments and parents", async () => {
+    const withAttachment = mailWithAttachments("att@x", "Mit Anhang", "Siehe Anhang.", [
+      { filename: "bericht.pdf", contentType: "application/pdf", data: "%PDF-1.4 fake" },
+    ]);
+    await seed(server, "alice", "INBOX", [{ raw: withAttachment }, { raw: mail("q@x", "Frage", "Can we meet at 11am or 3pm?") }]);
+    await sync("full");
+    // A copy of the indexed mail in another folder, and a reply whose parent only RAGFlow has.
+    await seed(server, "alice", "Archiv.2025", [{ raw: withAttachment }]);
+    await seed(server, "alice", "INBOX", [{ raw: mail("re@x", "Re: Frage", "ok, at 3pm\n\nOn Mon Anna wrote:\n> Can we meet at 11am or 3pm?", "q@x") }]);
+    const walks = countWalks();
+    const r = await sync("incremental");
+    expect(walks.full).toBe(0);
+    expect(r.uploaded).toHaveLength(1);
+    expect(dataset.byMessageId("att@x")).toHaveLength(1);
+    const expected = new Set(["alice/INBOX", "alice/Archiv/2025"]);
+    expect(new Set(folders("att@x") as string[])).toEqual(expected);
+    const attachments = [...dataset.docs.values()].filter((d) => d.meta["kind"] === "attachment");
+    expect(attachments).toHaveLength(1);
+    expect(new Set(attachments[0]!.meta["folder"] as string[])).toEqual(expected);
+    expect(dataset.byMessageId("re@x")[0]!.content).toContain(EXCERPT_HEADING);
+  });
+
+  it("recognises a mail without Message-ID in a new folder by lookup", async () => {
+    await seed(server, "alice", "INBOX", [{ raw: fixture("no-message-id.eml") }]);
+    await sync("full");
+    await seed(server, "alice", "Archiv.2025", [{ raw: fixture("no-message-id.eml") }]);
+    const walks = countWalks();
+    const r = await sync("incremental");
+    expect(walks.full).toBe(0);
+    expect(r.uploaded).toEqual([]);
+    expect(dataset.docs.size).toBe(1);
+    expect([...dataset.docs.values()][0]!.meta["folder"]).toContain("alice/Archiv/2025");
+  });
+
+  it("lists every document where RAGFlow's metadata filters miss documents (unpatched server)", async () => {
+    await seed(server, "alice", "INBOX", [1, 2, 3].map((i) => ({ raw: mail(`f${i}@x`, `F${i}`, `f${i}`) })));
+    await sync("full");
+    // Like unpatched RAGFlow with its 10,000: the filters know only 2 of the 3 documents.
+    dataset.metadataFilterCap = 2;
+    const unknown = invisibleToFilters();
+    await seed(server, "alice", "Archiv.2025", [{ raw: mail(unknown, "F", "f") }]);
+    const walks = countWalks();
+    const log = memoryLogger();
+    const r = await sync("incremental", { metadataFilterWindow: 2, log });
+    expect(walks.full).toBe(1);
+    expect(log.lines.some((l) => l.startsWith("warning:") && l.includes("metadata filters miss documents"))).toBe(true);
+    expect(r.uploaded).toEqual([]);
+    for (const i of [1, 2, 3]) expect(dataset.byMessageId(`f${i}@x`)).toHaveLength(1);
+  });
+
+  it("the lookups would have uploaded a duplicate there (the check above is needed)", async () => {
+    await seed(server, "alice", "INBOX", [1, 2, 3].map((i) => ({ raw: mail(`g${i}@x`, `G${i}`, `g${i}`) })));
+    await sync("full");
+    dataset.metadataFilterCap = 2;
+    const unknown = invisibleToFilters();
+    await seed(server, "alice", "Archiv.2025", [{ raw: mail(unknown, "G", "g") }]);
+    // A window the dataset does not exceed: the check passes, and the lookup misses the mail.
+    await sync("incremental", { metadataFilterWindow: 10 });
+    expect(dataset.byMessageId(unknown)).toHaveLength(2);
+  });
+
+  it("lists every document when there are more Message-IDs to look up than the limit", async () => {
+    await seed(server, "alice", "INBOX", [{ raw: mail("l1@x", "L1", "l1") }]);
+    await sync("full");
+    await seed(server, "alice", "INBOX", [{ raw: mail("l2@x", "L2", "l2") }, { raw: mail("l3@x", "L3", "l3") }]);
+    const walks = countWalks();
+    const r = await sync("incremental", { lookupLimit: 1 });
+    expect(walks.full).toBe(1);
+    expect(r.uploaded).toHaveLength(2);
   });
 });
 

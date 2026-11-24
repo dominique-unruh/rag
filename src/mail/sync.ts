@@ -5,15 +5,19 @@
  * carries its `message_id` in metadata); the only local state is the cursor.
  * A run goes through these phases:
  *
- *  1. **Repair**: delete half-finished uploads, start never-started parsing.
- *  2. **Cursor**: incremental runs load it (missing → run as full sync).
- *  3. **Discovery**: list the dataset's IMAP folders. Incremental: only UIDs
+ *  1. **Cursor**: incremental runs load it (missing → run as full sync).
+ *  2. **Discovery**: list the dataset's IMAP folders. Incremental: only UIDs
  *     above the cursor (whole folder if new or UIDVALIDITY changed). Full:
  *     everything. Mails are grouped by Message-ID (one document per mail,
  *     even if it is in several folders or accounts).
- *  4. **Compare** with RAGFlow: which Message-IDs exist already, and whether
- *     each mail's parent is known (in RAGFlow or on the server), which decides
- *     quote trimming independently of processing order.
+ *  3. **RAGFlow**: find out which of these mails are indexed already. Full
+ *     sync: list every document. Incremental: look up the Message-IDs by
+ *     metadata filter (a few requests), unless RAGFlow's filters are
+ *     unreliable (unpatched server, see indexed.ts) or there are very many.
+ *     Then **repair**: delete half-finished uploads, start never-started parsing.
+ *  4. **Compare**: which Message-IDs exist already, and whether each mail's
+ *     parent is known (in RAGFlow or on the server), which decides quote
+ *     trimming independently of processing order.
  *  5. **Process** each mail with `parallelism` workers: existing → update
  *     location metadata if it changed; new → fetch, render, upload, set
  *     metadata, start parsing. A graceful stop finishes the mails in flight.
@@ -34,6 +38,7 @@ import type { StopSignal } from "../shared/stop.ts";
 import type { DatasetConfig, MailConfig } from "./config.ts";
 import { Cursor, FolderProgress } from "./cursor.ts";
 import { selectFolders } from "./folders.ts";
+import { IndexedDocuments, listAllDocuments, metadataFiltersReliable } from "./indexed.ts";
 import type { AttachmentOptions } from "./attachments.ts";
 import { attachmentDocument, attachmentHash, type MailDocument, type MailLocation, locationMeta, renderMail } from "./render.ts";
 import type { SessionPool } from "./sessions.ts";
@@ -58,7 +63,17 @@ export interface SyncOptions {
   retryDelaysMs?: readonly number[];
   /** How often the cursor is saved during the run (default: every minute). */
   cursorSaveIntervalMs?: number;
+  /** Look up at most this many Message-IDs by filter; above, list all documents (mainly for tests). */
+  lookupLimit?: number;
+  /** How many documents unpatched RAGFlow's metadata filters see (mainly for tests; see indexed.ts). */
+  metadataFilterWindow?: number;
 }
+
+/**
+ * Above this many Message-IDs to look up (40 requests), listing every
+ * document is about as fast, so an incremental sync lists.
+ */
+const LOOKUP_LIMIT = 2000;
 
 /** Saving the cursor during a run bounds what a hard abort costs: the next run re-lists from there. */
 const CURSOR_SAVE_INTERVAL_MS = 60_000;
@@ -164,20 +179,9 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
     discoveryErrors: 0,
   };
 
-  // 1. Repair.
-  report.repair = await repairDataset(dataset, {
-    dryRun,
-    ...(options.allowLargeDeletion ? {} : { maxDeletions: (options.deletionSafety ?? DELETION_SAFETY).count }),
-  });
-  if (report.repair.withheld) {
-    log.warn(
-      `[${datasetKey}] ${report.repair.withheld} documents have no metadata; an aborted run leaves only a few, so they are not deleted. ` +
-        `Check them (mail show <id>), then re-run with --allow-large-deletion if they are leftovers.`,
-    );
-  }
-  for (const e of report.repair.errors) log.warn(`[${datasetKey}] repair incomplete (continuing; the next run tries again): ${e}`);
+  const tag = `[${datasetKey}]`;
 
-  // 2. Cursor.
+  // 1. Cursor.
   let previous: Cursor | undefined;
   if (options.mode === "incremental") {
     previous = Cursor.load(options.cursorFile, datasetKey);
@@ -189,8 +193,7 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
   const mode = report.mode;
   const next = mode === "incremental" && previous ? previous : Cursor.empty(options.cursorFile, datasetKey);
 
-  // 3. Discovery.
-  const tag = `[${datasetKey}]`;
+  // 2. Discovery.
   const started = Date.now();
   log.info(`${tag} listing ${mode === "full" ? "all mails" : "new mails"} on the server…`);
   const groups = new Map<string, Group>();
@@ -238,20 +241,62 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
   log.status(undefined);
   // Stopped while listing: nothing was changed yet, and the cursor stays as it is.
   if (deps.stop.requested) return { ...report, stopped: true };
-  log.info(`${tag} ${formatCount(report.listed)} mails in ${listedFolders.size} folders listed (${formatDuration(Date.now() - started)}); comparing with RAGFlow…`);
+  log.info(`${tag} ${formatCount(report.listed)} mails in ${listedFolders.size} folders listed (${formatDuration(Date.now() - started)})`);
+
+  // 3. What RAGFlow has already, and repair.
+  //
+  // A full sync lists every document (it must see all of them to find
+  // deletions). An incremental sync looks up just the mails it has seen (and
+  // their parents) by metadata filter, which takes a few requests instead of
+  // minutes, if RAGFlow's filters are reliable (unpatched RAGFlow's are not
+  // beyond 10,000 documents, see indexed.ts) and the run has not seen so many
+  // mails that listing everything is cheaper.
+  const wanted = new Set(serverIds);
+  for (const g of groups.values()) if (g.inReplyTo[0] !== undefined) wanted.add(g.inReplyTo[0]);
+  const lookupLimit = options.lookupLimit ?? LOOKUP_LIMIT;
+  let useLookups = mode === "incremental" && wanted.size <= lookupLimit;
+  if (useLookups && !(await metadataFiltersReliable(dataset, options.metadataFilterWindow))) {
+    log.warn(`${tag} RAGFlow's metadata filters miss documents in this dataset (RAGFlow without the metadata paging patch?); listing all documents instead`);
+    useLookups = false;
+  }
+  let indexed: IndexedDocuments;
+  let repairCandidates: DocumentInfo[];
+  if (useLookups) {
+    log.info(`${tag} looking up ${formatCount(wanted.size)} Message-IDs in RAGFlow…`);
+    indexed = IndexedDocuments.byLookup(dataset);
+    await indexed.load(wanted);
+    // Leftovers of aborted runs: documents without metadata, documents never parsed.
+    const [orphans, unstarted] = await Promise.all([dataset.listDocuments({ withoutMetadata: true }), dataset.listDocuments({ status: ["UNSTART"] })]);
+    repairCandidates = [...new Map([...orphans, ...unstarted].map((d) => [d.id, d])).values()];
+  } else {
+    log.info(`${tag} listing documents in RAGFlow…`);
+    const all = await listAllDocuments(dataset, deps.stop, (n, expected) =>
+      log.status(`${tag} listing RAGFlow documents: ${formatCount(n)} of ${formatCount(expected)}`),
+    );
+    log.status(undefined);
+    // Stopped while listing: nothing was changed yet, and the cursor stays as it is.
+    if (!all) return { ...report, stopped: true };
+    indexed = IndexedDocuments.fromListing(dataset, all);
+    repairCandidates = all;
+  }
+  report.repair = await repairDataset(dataset, repairCandidates, {
+    dryRun,
+    ...(options.allowLargeDeletion ? {} : { maxDeletions: (options.deletionSafety ?? DELETION_SAFETY).count }),
+  });
+  // The deleted leftovers are gone (in a dry run: would be); the full sync's
+  // deletion step must not count them again.
+  indexed.remove(new Set(report.repair.deleted.map((d) => d.id)));
+  if (report.repair.withheld) {
+    log.warn(
+      `[${datasetKey}] ${report.repair.withheld} documents have no metadata; an aborted run leaves only a few, so they are not deleted. ` +
+        `Check them (mail show <id>), then re-run with --allow-large-deletion if they are leftovers.`,
+    );
+  }
+  for (const e of report.repair.errors) log.warn(`[${datasetKey}] repair incomplete (continuing; the next run tries again): ${e}`);
 
   // 4. Compare with RAGFlow.
-  //
-  // Always by listing every document, in both modes. RAGFlow's metadata
-  // filters (`metadata=…`, `return_empty_metadata`) only see the first 10,000
-  // documents with metadata (Elasticsearch's result window): on the real
-  // dataset a Message-ID lookup missed every document beyond that, so the
-  // sync would have uploaded them again. The plain listing pages through the
-  // database and returns each page's metadata correctly.
-  const existing = new Map<string, DocumentInfo>();
-  const attachmentsByParent = new Map<string, DocumentInfo[]>();
-  /** The attachment documents of a mail, from the listing. */
-  const attachmentDocsOf = async (parentId: string): Promise<DocumentInfo[]> => attachmentsByParent.get(parentId) ?? [];
+  /** The attachment documents of a mail. */
+  const attachmentDocsOf = async (parentId: string): Promise<DocumentInfo[]> => indexed.attachmentsOf(parentId);
   /**
    * Apply a mail's location update to the mail document and its attachments.
    * Each attachment is checked on its own, not only when the mail changed: an
@@ -272,32 +317,9 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
     report.updated.push(doc.name);
     log.verbose(`[${datasetKey}] update ${doc.name}`);
   };
-  const expectedCount = await dataset.countDocuments();
-  const allDocuments: DocumentInfo[] = [];
-  for await (const d of dataset.documents()) {
-    if (deps.stop.requested) break;
-    allDocuments.push(d);
-    if (allDocuments.length % 100 === 0) {
-      log.status(`${tag} comparing with RAGFlow: ${formatCount(allDocuments.length)} of ${formatCount(expectedCount)} documents listed`);
-    }
-    const id = d.metaFields["message_id"];
-    if (d.metaFields["kind"] === "mail" && typeof id === "string" && !existing.has(id)) existing.set(id, d);
-    const parent = d.metaFields["parent_message_id"];
-    if (d.metaFields["kind"] === "attachment" && typeof parent === "string") {
-      attachmentsByParent.set(parent, [...(attachmentsByParent.get(parent) ?? []), d]);
-    }
-  }
-  log.status(undefined);
-  // An incomplete listing would make the sync upload duplicates (or, in full
-  // mode, delete what it missed): better stop.
-  if (!deps.stop.requested && allDocuments.length < expectedCount) {
-    throw new Error(`RAGFlow listed only ${allDocuments.length} of ${expectedCount} documents; not syncing on an incomplete picture`);
-  }
-  // Stopped while comparing: the comparison is incomplete, so do nothing with it.
-  if (deps.stop.requested) return { ...report, stopped: true };
   const parentKnown = (g: Group) => {
     const parent = g.inReplyTo[0];
-    return parent !== undefined && (serverIds.has(parent) || existing.has(parent));
+    return parent !== undefined && (serverIds.has(parent) || indexed.mail(parent) !== undefined);
   };
 
   /** Render a mail the way this dataset is configured. */
@@ -385,7 +407,7 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
     for (const p of progress.values()) next.set(p.account, p.path, { uidValidity: p.uidValidity, lastUid: p.tracker.safeUid });
     if (!dryRun) next.save();
   };
-  const isNew = (g: Group) => !(g.messageId && existing.has(g.messageId));
+  const isNew = (g: Group) => !(g.messageId && indexed.mail(g.messageId));
   const newMails = [...groups.values()].filter(isNew).length;
   const toProcess = Math.min(newMails, options.limit ?? Number.POSITIVE_INFINITY);
   log.info(
@@ -434,7 +456,7 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
 
   async function processGroup(group: Group): Promise<void> {
     const where = describe(group);
-    let doc = group.messageId ? existing.get(group.messageId) : undefined;
+    let doc = group.messageId ? indexed.mail(group.messageId) : undefined;
     if (doc && group.messageId) {
       if (mode === "full" && skippedOf(doc).length) doc = await retrySkipped(doc, group, where);
       await updateLocations(doc, group.messageId, group.sightings);
@@ -462,7 +484,8 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
     if (!group.messageId) {
       // Identity of a mail without Message-ID comes from its content hash.
       const id = rendered.mail.messageId;
-      const known = existing.get(id);
+      await indexed.load([id]);
+      const known = indexed.mail(id);
       if (known) {
         serverIds.add(id);
         await updateLocations(known, id, group.sightings);
@@ -486,7 +509,9 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
   }
 
   // 6. Delete (full sync only, and only on complete information).
-  if (mode === "full" && !report.stopped && report.discoveryErrors === 0) {
+  // A full sync always lists every document (step 3); `complete` guards that.
+  const allDocuments = indexed.all;
+  if (mode === "full" && indexed.complete && !report.stopped && report.discoveryErrors === 0) {
     const keep = new Set<string>();
     const doomed: DocumentInfo[] = [];
     for (const d of allDocuments) {
