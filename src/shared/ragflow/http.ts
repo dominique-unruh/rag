@@ -24,6 +24,15 @@ export class RagflowError extends Error {
   }
 }
 
+/**
+ * Whether RAGFlow refused to change a document because it is queued or being
+ * parsed ("document is currently "SCHEDULED" and cannot be modified"). That
+ * is temporary: the same request succeeds once parsing has finished.
+ */
+export function isDocumentBusy(err: unknown): boolean {
+  return err instanceof RagflowError && /is currently "\w+" and cannot be modified/.test(err.message);
+}
+
 /** Query string values; arrays become repeated parameters. */
 export type Query = Record<string, string | number | boolean | string[] | undefined>;
 

@@ -322,6 +322,12 @@ function printReport(log: Logger, key: string, r: SyncReport): void {
       (r.skippedByLimit ? `, ${r.skippedByLimit} left for later (--limit)` : "") +
       (r.deletionsWithheld ? `, ${r.deletionsWithheld} deletions withheld (safety limit)` : ""),
   );
+  if (r.deferred.length) {
+    log.warn(
+      `[${key}] ${r.deferred.length} location ${r.deferred.length === 1 ? "update" : "updates"} deferred: RAGFlow is still parsing ` +
+        `${r.deferred.length === 1 ? "that document" : "those documents"}; the next run retries (--verbose lists them)`,
+    );
+  }
   if (r.repair.errors.length) log.warn(`[${key}] repair incomplete (${r.repair.errors.length} failed requests); the next run tries again`);
   if (r.repair.deleted.length || r.repair.parsingStarted.length) {
     log.info(`[${key}] repair: ${r.repair.deleted.length} half-finished uploads ${would}deleted, parsing ${would}started for ${r.repair.parsingStarted.length}`);

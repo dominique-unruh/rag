@@ -171,6 +171,29 @@ describe("moves, flags and deletions", () => {
     expect(folders("mv@x")).toEqual(["alice/Archiv/2025"]);
   });
 
+  it("defers a location update while RAGFlow is still parsing the document; the next run applies it", async () => {
+    await seed(server, "alice", "INBOX", [{ raw: mail("busy@x", "Beschäftigt", "beschäftigt") }]);
+    await sync("full");
+    await seed(server, "alice", "Archiv.2025", [{ raw: mail("busy@x", "Beschäftigt", "beschäftigt") }]);
+    dataset.beforeSetMetadata = () => {
+      throw new RagflowError(
+        'document is currently "SCHEDULED" and cannot be modified; stop parsing or wait for it to finish before updating its configuration',
+        "PATCH /datasets/x/documents/y",
+        200,
+        102,
+      );
+    };
+    const busy = await sync("incremental");
+    expect(busy.deferred).toHaveLength(1);
+    expect(busy.failed).toEqual([]);
+    expect(folders("busy@x")).toEqual(["alice/INBOX"]);
+
+    dataset.beforeSetMetadata = () => undefined; // parsed meanwhile
+    const next = await sync("incremental");
+    expect(next.deferred).toEqual([]);
+    expect(new Set(folders("busy@x") as string[])).toEqual(new Set(["alice/INBOX", "alice/Archiv/2025"]));
+  });
+
   it("applies flag changes on a full sync only", async () => {
     const [uid] = await seed(server, "alice", "INBOX", [{ raw: mail("fl@x", "Flagge", "flagge") }]);
     await sync("full");

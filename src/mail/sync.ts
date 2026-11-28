@@ -32,7 +32,7 @@ import type { Logger } from "../shared/log.ts";
 import { runPool } from "../shared/pool.ts";
 import { formatCount, formatDuration, remainingMs } from "../shared/progress.ts";
 import { retry } from "../shared/retry.ts";
-import { type DocumentInfo, type MetaFields, RagflowError } from "../shared/ragflow/index.ts";
+import { type DocumentInfo, isDocumentBusy, type MetaFields, RagflowError } from "../shared/ragflow/index.ts";
 import { type DatasetPort, deleteInBatches, type RepairReport, repairDataset } from "../shared/ragflow/maintenance.ts";
 import type { StopSignal } from "../shared/stop.ts";
 import type { DatasetConfig, MailConfig } from "./config.ts";
@@ -106,6 +106,8 @@ export interface SyncReport {
   /** Deletions held back by the safety threshold. */
   deletionsWithheld: number;
   failed: { what: string; error: string }[];
+  /** Location updates RAGFlow refused because the document was still being parsed (retried next run). */
+  deferred: string[];
   skippedByLimit: number;
   stopped: boolean;
   /** Folders that could not be listed (errors already logged). */
@@ -174,6 +176,7 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
     deleted: [],
     deletionsWithheld: 0,
     failed: [],
+    deferred: [],
     skippedByLimit: 0,
     stopped: false,
     discoveryErrors: 0,
@@ -454,13 +457,31 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
   report.stopped = pool.stopped;
   log.status(undefined);
 
+  /**
+   * Update a mail's locations, or defer it if RAGFlow refuses because the
+   * document is still queued or being parsed. A deferred mail is not finished,
+   * so the cursor stays before it and the next run tries again; that is
+   * routine while RAGFlow has a parse backlog, hence no error. Returns whether
+   * the mail is done.
+   */
+  async function updateLocationsOrDefer(doc: DocumentInfo, parentId: string, group: Group, where: string): Promise<boolean> {
+    try {
+      await updateLocations(doc, parentId, group.sightings);
+      return true;
+    } catch (err) {
+      if (!isDocumentBusy(err)) throw err;
+      report.deferred.push(where);
+      log.verbose(`[${datasetKey}] deferred ${where}: ${(err as Error).message}`);
+      return false;
+    }
+  }
+
   async function processGroup(group: Group): Promise<void> {
     const where = describe(group);
     let doc = group.messageId ? indexed.mail(group.messageId) : undefined;
     if (doc && group.messageId) {
       if (mode === "full" && skippedOf(doc).length) doc = await retrySkipped(doc, group, where);
-      await updateLocations(doc, group.messageId, group.sightings);
-      finish(group);
+      if (await updateLocationsOrDefer(doc, group.messageId, group, where)) finish(group);
       return;
     }
     if (uploadSlots <= 0) {
@@ -488,8 +509,7 @@ async function runSync(options: SyncOptions, deps: SyncDeps): Promise<SyncReport
       const known = indexed.mail(id);
       if (known) {
         serverIds.add(id);
-        await updateLocations(known, id, group.sightings);
-        finish(group);
+        if (await updateLocationsOrDefer(known, id, group, where)) finish(group);
         return;
       }
       serverIds.add(id);

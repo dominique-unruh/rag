@@ -8,7 +8,7 @@ import { secretRefSchema, type Secrets } from "../secrets.ts";
 import { Ragflow } from "./client.ts";
 
 export * from "./client.ts";
-export { RagflowError } from "./http.ts";
+export { isDocumentBusy, RagflowError } from "./http.ts";
 export * from "./refs.ts";
 export * from "./names.ts";
 
