@@ -17,7 +17,7 @@
  */
 import { parseHTML } from "linkedom";
 import TurndownService from "turndown";
-import type { MailPart } from "./parse.ts";
+import { contentIdOfCidUrl, type MailPart } from "./parse.ts";
 import { type ExcerptOptions, splitTextQuote, withParentExcerpt } from "./quotes.ts";
 
 export interface BodyOptions {
@@ -97,7 +97,7 @@ function rewriteImages(body: HTMLElement, inline: Map<string, MailPart>, minImag
     const src = (img.getAttribute("src") ?? "").trim();
     const alt = (img.getAttribute("alt") ?? "").trim();
     if (src.toLowerCase().startsWith("cid:")) {
-      const cid = decodeURIComponent(src.slice(4)).toLowerCase();
+      const cid = contentIdOfCidUrl(src.slice(4));
       const part = inline.get(cid);
       if (part && part.data.length >= minImageBytes) {
         img.setAttribute("src", `data:${part.mimeType};base64,${Buffer.from(part.data).toString("base64")}`);

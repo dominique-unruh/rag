@@ -189,6 +189,23 @@ describe("HTML and images", () => {
     const doc = await render("inline-images.eml", { body: { minImageBytes: 0 } });
     expect(doc.content).toContain("![Logo](data:image/png;base64,");
   });
+
+  it("renders a mail whose cid: references are not valid percent-encoding (seen in spam)", async () => {
+    const raw = [
+      "From: Shop <shop@example.org>",
+      "To: Bob <bob@example.org>",
+      "Subject: Angebot",
+      "Date: Mon, 02 Nov 2026 10:00:00 +0100",
+      "Message-ID: <spam-cid@example.org>",
+      "Content-Type: text/html; charset=utf-8",
+      "",
+      '<p>Rabatt 50%</p><img src="cid:img%zz01" alt="Banner"><a href="x"><img src="cid:100%"></a>',
+      "",
+    ].join("\r\n");
+    const doc = await renderMail(new TextEncoder().encode(raw), { locations: [], flags: [], mailLinkBase: BASE });
+    expect(doc.content).toContain("Rabatt 50%");
+    expect(doc.content).not.toContain("cid:");
+  });
 });
 
 describe("special mails", () => {

@@ -82,6 +82,20 @@ const ENCRYPTED_TYPES = new Set([
 ]);
 
 /**
+ * The Content-ID a `cid:` URL refers to (the part after `cid:`), lowercased
+ * for matching. RFC 2392 percent-encodes it, but mails in the wild (spam
+ * especially) contain invalid sequences such as a lone `%`; then the URL is
+ * taken as written instead of failing the whole mail ("URI malformed").
+ */
+export function contentIdOfCidUrl(ref: string): string {
+  try {
+    return decodeURIComponent(ref).toLowerCase();
+  } catch {
+    return ref.toLowerCase();
+  }
+}
+
+/**
  * Split the non-body parts into inline images (referenced from the HTML via
  * `cid:`) and real attachments. An image that is marked inline but not
  * referenced from the HTML would otherwise be invisible, so it counts as an
@@ -90,7 +104,7 @@ const ENCRYPTED_TYPES = new Set([
 export function splitParts(mail: ParsedMail): { inline: Map<string, MailPart>; attachments: MailPart[] } {
   const referenced = new Set<string>();
   for (const m of (mail.html ?? "").matchAll(/cid:([^"'\s)>]+)/gi)) {
-    referenced.add(decodeURIComponent(m[1] ?? "").toLowerCase());
+    referenced.add(contentIdOfCidUrl(m[1] ?? ""));
   }
   const inline = new Map<string, MailPart>();
   const attachments: MailPart[] = [];
